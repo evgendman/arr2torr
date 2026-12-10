@@ -1,5 +1,34 @@
 # Roadmap
 
+## v1.4.3 planned — normalize Prowlarr proxy URLs before resolving
+
+**Status: implementation prepared in branch `feature/prowlarr-file-url-shortening-v1.4.3`; 77 unit tests pass locally on Python 3.14.4. GitHub Actions and MINI-Ubuntu deployment remain pending. The installed v1.4.2 binary is unchanged.**
+
+### Problem observed
+
+A real Radarr Grabbed record contained a Prowlarr proxy URL of 8,208 characters. Its `file` query parameter held the complete release title (1,118 characters, including the detailed audio-track list). The first GET to the local Prowlarr `/{indexer_id}/download` endpoint returned HTTP 414 before Prowlarr could process the protected `link` value. Passing that same original URL directly to TorrServer also failed because TorrServer received the same 414 from Prowlarr.
+
+The issue is not the selected torrent or its infohash. In a controlled check, changing only `file` to Prowlarr's own default value `t` shortened the URL to 3,131 characters; Prowlarr then returned HTTP 301 to a magnet with the expected infohash and the tracker's announce list. TorrServer accepted that magnet and produced non-empty FileStats. The torrent was removed after the isolated test.
+
+### Change in v1.4.3
+
+- Recognize only Prowlarr proxy URLs shaped like `/{numeric_indexer_id}/download` (including an optional reverse-proxy path prefix) and carrying the `apikey`, `link` and `file` query parameters.
+- Replace the value of `file` with `t` before the preliminary HTTP GET. Preserve the API key, encrypted `link`, all other query parameters and the original infohash.
+- Apply the same normalization when `resolve_download_url=false`, so bypassing the preliminary GET does not reintroduce the overlong Prowlarr URL when it is passed to TorrServer.
+- Leave magnets, direct indexer URLs and other non-Prowlarr URLs unchanged.
+- Keep the original Arr `sourceTitle` as the separate TorrServer `title` field. The short Prowlarr `file` label does not rename Arr history, alter the Grabbed record, run a download-client action, or create a local `.torrent` file. Prowlarr may use `t` as its own activity/attachment label; this does not change Arr's release title or the TorrServer title supplied by arr2torr.
+
+### Acceptance checklist
+
+- [x] Normalize only Prowlarr proxy URL signatures; preserve every query parameter except `file`.
+- [x] Cover long and short titles, optional reverse-proxy prefixes, non-Prowlarr URLs, magnet URLs, the HTTP pre-request path and the `resolve_download_url=false` add path (77 local tests pass on Python 3.14.4).
+- [x] Run `py_compile` and 77 local unit tests on Python 3.14.4.
+- [ ] Run GitHub Actions on Python 3.11, 3.12 and 3.14.
+- [ ] Deploy the candidate binary to MINI-Ubuntu without enabling any importer timer; verify version/hash and a Radarr-1080 dry-run.
+- [ ] Keep all four importer timers disabled until a separately approved live run.
+
+
+
 This document separates the installed torr-arr-importer revision, observed live behavior, historical results and remaining validation gates.
 
 
