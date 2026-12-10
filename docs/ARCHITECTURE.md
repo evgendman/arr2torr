@@ -1,6 +1,6 @@
 # Architecture and state model
 
-This document describes the **v1.4.1 candidate** on branch `feature/in-run-get-verification-v1.4.1`. GitHub Actions run [#156](https://github.com/evgendman/arr2torr/actions/runs/41210258165) passed on Python 3.11, 3.12 and 3.14 with 61 tests per version, compilation and version check. The candidate is not deployed. MINI-Ubuntu currently has v1.4.0 candidate code on disk but both importer timers are stopped; that code has not been run against production SQLite. The last live-validated behavior was v1.3.5. Comparative CPU/request measurements and live-host validation remain.
+This document describes the **v1.4.3 runtime** on MINI-Ubuntu, built on the v1.4.2 bounded verification queue. Version 1.4.3 is installed at `/opt/torr-arr-importer/importer.py`; SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. GitHub Actions [run #176](https://github.com/evgendman/arr2torr/actions/runs/48546834227) passed on Python 3.11, 3.12 and 3.14 with 77 tests per job, compilation and version check. All four Radarr/Sonarr 1080p/4K profiles completed production runs on 2026-12-10; all four timers are enabled and scheduled. The shared production SQLite integrity check returned `ok` (imports=3746; pending_adds=1148, all terminal `failed`; terminal_events=2). PR #8 remains draft and no release/tag has been published.
 
 ## 1. Source of truth
 
@@ -49,27 +49,32 @@ The resolved link is not saved into the custom metadata payload or SQLite. For r
 
 ## 4. Hash-addressed TorrServer access
 
-The v1.4.1 candidate does not call `POST /torrents {"action":"list"}` in ordinary processing or rebuild mode. Instead it calls:
+The importer does not call `POST /torrents {"action":"list"}` in ordinary processing or rebuild mode. Instead it calls:
 
     POST /torrents
     Content-Type: application/json
 
     {"action":"get","hash":"<exact-infohash>"}
 
-This request is made only for a new Arr hash or a hash that remains pending. Before the first get, the importer atomically claims the hash in the shared SQLite database. A competing Arr instance therefore skips the hash instead of issuing a duplicate get or add.
+This request is made only for a new Arr hash or a hash that remains in a non-terminal pending state. Before the first get, the importer atomically claims the hash in the shared SQLite database. A competing Arr instance therefore skips the hash instead of issuing a duplicate get or add.
 
-The first pass checks all unresolved pending hashes and eligible new candidates. Any hash that remains incomplete or uncertain enters one shared in-run verification carousel. The carousel sweeps the waiting hashes using exact-hash `action=get` at the configured interval; it does not repeatedly fetch the full TorrServer inventory.
+The v1.4.2/v1.4.3 implementation uses a **sliding verification window capped at five in-flight hashes per importer instance**. Existing eligible pending hashes are considered before new candidates. When a hash is confirmed, terminally failed, or deferred after its bounded observation window, its slot is released and the next eligible hash can enter; the importer does not build an unbounded in-memory queue and wait for it serially. The cap is per instance, so four concurrent instances can have up to 20 in-flight hashes in aggregate. The shared SQLite claim prevents duplicate work on the same hash across instances.
+
+Each in-flight hash is polled by exact-hash `action=get` at the configured interval. Each hash has its own `verification_timeout_sec` deadline (default 120 seconds), measured from entry into active verification. A timeout ends that hash's current observation window and releases its slot; it does not block the rest of the queue.
 
 Relevant outcomes:
 
-- **Usable FileStats:** record the hash in shared `imports` and remove it from the queue immediately.
-- **Object exists but FileStats are incomplete:** retain a pending row and continue polling; do not submit a duplicate add.
+- **Usable FileStats:** record the hash in shared `imports` and remove its pending row.
+- **Object exists but FileStats are incomplete:** retain the row and continue polling within the bounded window; do not submit a duplicate add.
+- **Verification window expires:** increment the separate `verification_attempt_count` once for the window. Attempts one and two enter `verification_retry_wait` for a later run of the owning instance; the third exhausted window becomes terminal `failed`.
 - **HTTP 404 for a new candidate:** prepare media/link data, atomically claim the hash, then submit one `action=add`.
-- **HTTP 404 after a previously accepted add:** do not immediately resend. Count at most one missing observation per importer execution; two observations on separate runs are required before the bounded retry/backoff path.
+- **HTTP 404 after a previously accepted add:** do not immediately resend. Count at most one missing observation per importer execution; two observations on separate runs are required before the bounded add-retry path.
 
-Network errors and HTTP 5xx responses are unknown observations, not evidence that a torrent is absent. They do not consume the add-attempt counter.
+Network errors, HTTP 5xx, rate limiting and authentication/configuration errors are unknown service observations, not evidence that a torrent is absent or defective. They do not consume add or verification attempts. After three consecutive TorrServer API errors in one run, a per-run circuit breaker stops further API work and defers unresolved hashes; a successful response resets the error streak.
 
 TorrServer MatriX.145 `action=get` can invoke its database-backed reload path when a hash exists in the TorrServer database but is not active in memory. Such a response commonly reports `Torrent in db` without usable FileStats. The same run's subsequent carousel reads observe the reload; the importer does not send a duplicate metadata-activation `add`.
+
+If a process is interrupted, persisted active-window markers for that source are recovered without charging a verification attempt; the item is rechecked in a later run.
 
 ## 5. Candidate and pending-state model
 
@@ -77,20 +82,24 @@ Let:
 
 - **A** = unique infohashes with usable Grabbed records in the current Arr history;
 - **I** = hashes in the shared SQLite verified-import history;
-- **P** = hashes in the shared SQLite pending table.
+- **P** = hashes represented in the shared SQLite `pending_adds` table, including retry-wait and terminal rows.
 
-In normal mode, a hash in **I** is excluded without querying TorrServer. A hash in **P** is handled only through its existing state and owning Arr instance. New candidates are:
+In normal mode, a hash in **I** is excluded without querying TorrServer. A hash in **P** is handled only through its existing state and owning Arr instance; terminal `failed` rows are not silently re-armed. New candidates are:
 
     New candidates = A − I − P
 
-For every unresolved hash, the current run performs repeated exact-hash `get` observations in one shared carousel. A candidate enters the queue when its first read is incomplete/uncertain or after an accepted add does not immediately contain FileStats. Its own `verification_timeout_sec` deadline (default 120 seconds) begins at queue entry.
+For each source instance, the importer admits eligible work into the five-slot sliding window. Existing pending rows that are due for observation take priority; once a slot is released, the next eligible pending hash or new candidate is admitted. Separate instance runs may operate concurrently, but the shared SQLite claim prevents the same hash from being processed by two instances at once.
 
-- Usable FileStats promote the row to `imports` and remove it from the queue immediately.
-- An incomplete object stays pending and is checked on the next carousel sweep.
-- An individual timeout ends only the current run's wait for that hash. The row remains pending for the next timer run; timeout does not increment `attempt_count`, create a metadata-failure counter or trigger terminal blocklisting.
-- Two 404 observations from separate importer runs after a previous accepted add move the row into retry/backoff or terminal failure according to `max_add_attempts`.
+Each hash enters active verification with its own `verification_timeout_sec` deadline (default 120 seconds). Repeated exact-hash `get` observations within that window do not each consume an attempt.
 
-Only actual `action=add` submissions increment `attempt_count`. Atomic claims and read-only `get` observations do not consume attempts. Automatic HTTP retries are disabled for `action=add`; ambiguous outcomes are reconciled by later hash-addressed reads.
+- Usable FileStats promote the hash to `imports` and remove its pending row immediately.
+- An incomplete object remains in the active window until it becomes ready or that hash's deadline expires.
+- On the first or second expired verification window, increment `verification_attempt_count`, move the row to `verification_retry_wait`, release its slot and defer it to the next run of the owning instance.
+- The third expired verification window makes the row terminal `failed`; it is not re-added merely because FileStats did not appear.
+- Network/service errors release active slots and defer unresolved work without charging add or verification attempts. The per-run circuit breaker prevents a service-wide failure from generating an unbounded request burst.
+- After an accepted add, two HTTP 404 observations on separate importer runs are required before the bounded add-retry path is considered.
+
+Only actual `action=add` submissions increment `attempt_count` (maximum three). Atomic claims and read-only `get` observations do not consume add attempts. The separate `verification_attempt_count` (maximum three) measures expired observation windows, not individual GET requests.
 
 A successful import means a non-empty `FileStats` list for the exact expected hash, with positive unique file IDs and unique safe relative paths. HTTP 200, an echoed hash, database membership or a status string alone is never sufficient.
 
@@ -169,16 +178,19 @@ target_quality is descriptive configuration data. It represents which Arr lane c
 
 - One newest Arr history row is retained per hash before candidate selection.
 - Only usable FileStats for the exact hash satisfy the success contract.
-- New and pending hashes are inspected using address-specific action=get; ordinary processing does not retrieve the full TorrServer inventory.
-- Present-but-incomplete and DB-only objects remain pending. MatriX.145 action=get may initiate a database-backed reload; no separate metadata-activation add is sent.
-- A 404 after an earlier add is observed on two separate timer runs before the existing bounded retry/backoff policy is entered.
-- Permanent HTTP 4xx responses, including 401/403, are not retried automatically by the HTTP client.
-- HTTP 408, 429, 5xx and network failures from read-only requests can be retried according to retry_count and retry_delay. The side-effecting TorrServer action=add uses retry_count=0; uncertain results are reconciled by later exact-hash reads.
-- Only actual add submissions increment max_add_attempts. Hash reservations and get observations do not consume attempts.
+- New and non-terminal pending hashes are inspected using exact-hash `action=get`; ordinary processing does not retrieve the full TorrServer inventory.
+- Each importer instance has a sliding verification window of at most five in-flight hashes. The cap is per instance, while shared SQLite claims prevent duplicate cross-instance work.
+- Present-but-incomplete and DB-only objects remain in the active verification window; MatriX.145 `action=get` may initiate a database-backed reload. No separate metadata-activation add is sent.
+- An expired FileStats verification window increments `verification_attempt_count` once. The first two expirations defer the row to `verification_retry_wait`; the third makes it terminal `failed`.
+- A 404 after an earlier accepted add is observed on two separate importer runs before the existing bounded add-retry policy is entered.
+- Only actual add submissions increment `attempt_count` and count against `max_add_attempts`. Hash reservations and read-only get observations do not consume add attempts.
+- Network/API errors do not prove a release is defective and do not consume add or verification attempts. A per-run circuit breaker opens after three consecutive TorrServer API errors and defers unresolved work; a successful response resets the streak.
+- Release-specific permanent input errors and exhausted add/verification limits can trigger terminal Radarr/Sonarr failed-download handling. Network, authorization and service-wide configuration failures must not trigger release blocklisting.
+- Automatic HTTP retries are disabled for the side-effecting TorrServer `action=add`; uncertain results are reconciled by later exact-hash reads.
 - API-like URL query credentials are redacted in logs/exceptions.
 - Each instance has its own process lock. The shared SQLite pending claim prevents overlapping Arr instances from adding the same hash concurrently.
 - Successful new/pending imports are recorded in SQLite only after usable FileStats are observed for the exact hash.
-- --dry-run prints candidate decisions and media identifiers but does not call TorrServer or alter import/pending state.
+- `--dry-run` prints candidate decisions and media identifiers but does not call TorrServer or alter import/pending state.
 
 ## 10. Notification state and failure summaries
 
