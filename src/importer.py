@@ -24,11 +24,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 DEFAULT_PAGE_SIZE = 1000
 DEFAULT_TIMEOUT = 30
 MAX_IN_FLIGHT = 5
@@ -55,6 +55,55 @@ class NetworkError(ImporterError):
 def redact_url(url: str) -> str:
     # Never expose API keys or other query credentials in logs/exceptions.
     return re.sub(r"([?&](?:apikey|api_key|key)=)[^&]*", r"\1<redacted>", url, flags=re.IGNORECASE)
+
+
+def normalize_prowlarr_download_url(url: str) -> str:
+    """Shorten the non-essential file label on a Prowlarr indexer proxy URL.
+
+    Prowlarr builds /{indexer_id}/download URLs with apikey, encrypted link and
+    file query parameters. Arr may populate file with the entire release title,
+    making the proxy URL exceed HTTP request-target limits before Prowlarr can
+    decrypt link and return the actual magnet/torrent. In this post-Grab importer
+    workflow, the release title is carried separately in the TorrServer payload;
+    Prowlarr's file label can safely use its own default value, "t".
+
+    Only the Prowlarr proxy URL shape is changed. All query parameters and values
+    other than file are retained. The value "t" may be reflected in Prowlarr's
+    own activity/attachment label; it does not change Arr history or the
+    TorrServer title supplied by the importer.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return url
+    if not re.search(r"/\d+/download/?$", parts.path, flags=re.IGNORECASE):
+        return url
+
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    names = {name.casefold() for name, _ in query}
+    if not {"apikey", "link", "file"}.issubset(names):
+        return url
+
+    rewritten = [
+        (name, "t" if name.casefold() == "file" else value)
+        for name, value in query
+    ]
+    if all(
+        old_value == new_value
+        for (_, old_value), (_, new_value) in zip(query, rewritten)
+    ):
+        return url
+
+    return urlunsplit((
+        parts.scheme,
+        parts.netloc,
+        parts.path,
+        urlencode(rewritten),
+        parts.fragment,
+    ))
 
 
 def is_retryable_http(code: int) -> bool:
@@ -87,7 +136,7 @@ class Config:
     state_db: str
     history_page_size: int = DEFAULT_PAGE_SIZE
     timeout: int = DEFAULT_TIMEOUT
-    user_agent: str = "torr-arr-importer/1.4.2"
+    user_agent: str = "torr-arr-importer/1.4.3"
     log_level: str = "INFO"
     log_file: str = ""
     retry_count: int = 2
@@ -290,13 +339,15 @@ class HttpClient:
 
 
     def resolve_link(self, url: str, max_redirects: int = 5) -> str:
-        """Resolve HTTP(S) download URLs to a magnet when the endpoint redirects to one.
+        """Resolve a download URL, shortening only recognized Prowlarr proxy labels.
 
-        This prevents a Prowlarr API key embedded in the download URL from being passed
-        onward to TorrServer (which may log its link). Non-redirect HTTP(S) URLs are
-        returned unchanged so TorrServer can handle direct .torrent URLs itself.
+        Prowlarr's non-essential file label can contain a full release title and
+        make the request target exceed HTTP limits. Normalize that label before
+        the first GET; leave other URLs, encrypted link values and credentials
+        semantically unchanged. Non-redirect HTTP(S) URLs are returned unchanged
+        after normalization so TorrServer can consume direct .torrent URLs.
         """
-        current = url
+        current = normalize_prowlarr_download_url(url)
         for _ in range(max_redirects + 1):
             if current.lower().startswith("magnet:"):
                 return current
@@ -2531,7 +2582,11 @@ def is_release_permanent_add_rejection(exc: HttpStatusError) -> bool:
 def add_to_torrserver(cfg: Config, ts: HttpClient, grab: Grab, media: dict[str, Any], resolved_link: str | None = None) -> dict[str, Any]:
     if not grab.download_url:
         raise ImporterError(f"hash={grab.hash} has no downloadUrl")
-    link = resolved_link if resolved_link is not None else (ts.resolve_link(grab.download_url) if cfg.resolve_download_url else grab.download_url)
+    link = resolved_link if resolved_link is not None else (
+        ts.resolve_link(grab.download_url)
+        if cfg.resolve_download_url
+        else normalize_prowlarr_download_url(grab.download_url)
+    )
     payload = {
         "action": "add",
         "link": link,
@@ -2635,7 +2690,8 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
                     raise ImporterError(f"hash={grab.hash} has no downloadUrl")
                 resolved_link = (
                     ts.resolve_link(grab.download_url)
-                    if cfg.resolve_download_url else grab.download_url
+                    if cfg.resolve_download_url
+                    else normalize_prowlarr_download_url(grab.download_url)
                 )
                 return media, resolved_link
             except Exception as exc:
@@ -3248,7 +3304,7 @@ def config_from_file(path: str) -> Config:
         state_db=str(raw.get("state_db", "/var/lib/torr-arr-importer/state.db")),
         history_page_size=int(raw.get("history_page_size", DEFAULT_PAGE_SIZE)),
         timeout=int(raw.get("timeout", DEFAULT_TIMEOUT)),
-        user_agent=str(raw.get("user_agent", "torr-arr-importer/1.4.2")),
+        user_agent=str(raw.get("user_agent", "torr-arr-importer/1.4.3")),
         log_level=str(raw.get("log_level", "INFO")).upper(),
         log_file=str(raw.get("log_file", "")),
         retry_count=int(raw.get("retry_count", 2)),
