@@ -1,6 +1,17 @@
 # Changelog
 
-## torr-arr-importer v1.4.2 — bounded queue candidate (implementation in progress; not yet deployed)
+## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (candidate)
+
+- Normalize recognized Prowlarr `/{indexer_id}/download` links by replacing the non-essential `file` label with `t` before the importer makes its HTTP request.
+- Prevent long Arr release titles from inflating the Prowlarr proxy URL and causing HTTP 414 before the protected source link can be resolved.
+- Preserve the Prowlarr API key, protected indexer link, other query parameters and infohash. Non-Prowlarr URLs and magnet links are unchanged.
+- Apply the same normalization when `resolve_download_url=false`, so the direct TorrServer add path is also protected from overlong Prowlarr URLs.
+- Preserve the full Arr release title in the separate TorrServer `title` field. No Arr history, Grab state, download-client or local media files are changed.
+- **Local validation:** `py_compile` passed and 77 unit tests passed on Python 3.14.4. GitHub Actions matrix and MINI-Ubuntu deployment remain pending.
+
+
+
+## torr-arr-importer v1.4.2 — bounded queue candidate (installed on MINI-Ubuntu; not yet released)
 
 - Replace the v1.4.1 build-then-poll queue with a sliding in-flight window capped at five unresolved torrents per importer instance. Existing pending rows are prioritized; each freed slot admits the next candidate immediately.
 - Start each verification deadline only when the item enters active verification. Poll unresolved hashes round-robin within the five-item window, avoiding the long serial queue that could outlive TorrServer's idle-cache timeout.
@@ -12,7 +23,7 @@
 - Extend Radarr/Sonarr terminal handling to include three exhausted FileStats verification windows even when fewer than three add calls were needed.
 - Add in-place migration of three `pending_adds` columns: `verification_attempt_count`, `verification_started_at` and `terminal_reason`. No schema reset or state database replacement is performed.
 - **Local validation:** 70 unit tests passed on Python 3.14.4; `py_compile` and `git diff --check` passed. Tests include five-slot queue cap, independent add/verification limits, v1.4.1 SQLite migration preservation, service circuit breaker, retry recovery and terminal Arr handling.
-- **Deployment status:** not yet installed on MINI-Ubuntu. The four systemd timers are currently disabled for the planned isolated `radarr-1080` live test. Production SQLite backup, in-place migration, live queue drain validation and GitHub Actions remain pending.
+- **Deployment status:** v1.4.2 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu. The production SQLite migration is complete and `integrity_check=ok`; GitHub Actions passed on Python 3.11, 3.12 and 3.14. Three isolated `radarr-1080` manual runs have exercised the bounded queue; the full backlog validation remains incomplete. All four importer timers remain disabled.
 
 
 ## torr-arr-importer v1.4.1 — installed and production-live-validated on MINI-Ubuntu (2026-10-31); not released
