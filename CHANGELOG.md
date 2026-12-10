@@ -1,5 +1,20 @@
 # Changelog
 
+## torr-arr-importer v1.4.2 — bounded queue candidate (implementation in progress; not yet deployed)
+
+- Replace the v1.4.1 build-then-poll queue with a sliding in-flight window capped at five unresolved torrents per importer instance. Existing pending rows are prioritized; each freed slot admits the next candidate immediately.
+- Start each verification deadline only when the item enters active verification. Poll unresolved hashes round-robin within the five-item window, avoiding the long serial queue that could outlive TorrServer's idle-cache timeout.
+- Add persistent `verification_attempt_count` separately from `attempt_count`. Three expired FileStats verification windows become terminal `failed`; the first two are persisted as `verification_retry_wait` for the next owning-instance run. GET polls do not consume attempts.
+- Preserve the existing maximum of three actual `action=add` submissions and the two-distinct-run 404 safeguard, including the absent-after-verification-retry path.
+- Treat release-specific TorrServer HTTP 400 parse/input rejection as terminal. Treat HTTP 401/403 and other service/configuration failures as operational; do not blocklist the release or consume add attempts for those definitive API rejections.
+- Add a per-run TorrServer circuit breaker after three consecutive API errors. It releases active windows and defers remaining candidates without charging verification attempts; successful responses reset the error streak.
+- Recover persisted active-window markers after process interruption without charging a verification attempt; resume the item on the next run.
+- Extend Radarr/Sonarr terminal handling to include three exhausted FileStats verification windows even when fewer than three add calls were needed.
+- Add in-place migration of three `pending_adds` columns: `verification_attempt_count`, `verification_started_at` and `terminal_reason`. No schema reset or state database replacement is performed.
+- **Local validation:** 70 unit tests passed on Python 3.14.4; `py_compile` and `git diff --check` passed. Tests include five-slot queue cap, independent add/verification limits, v1.4.1 SQLite migration preservation, service circuit breaker, retry recovery and terminal Arr handling.
+- **Deployment status:** not yet installed on MINI-Ubuntu. The four systemd timers are currently disabled for the planned isolated `radarr-1080` live test. Production SQLite backup, in-place migration, live queue drain validation and GitHub Actions remain pending.
+
+
 ## torr-arr-importer v1.4.1 — installed and production-live-validated on MINI-Ubuntu (2026-10-31); not released
 
 - Restore in-run verification after the initial candidate pass, using one shared carousel of exact-hash TorrServer `action=get` requests for all unresolved candidates.
