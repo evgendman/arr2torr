@@ -147,32 +147,36 @@ Each instance has its own TOML configuration, systemd service/timer instance, lo
 
     /var/lib/torr-arr-importer/state.db
 
-That shared history makes the instances cooperate instead of duplicating work. If the same infohash appears in different Arr histories, instances coordinate through the shared pending-add table as well as the TorrServer inventory, reducing duplicate requests even when per-instance timers overlap.
+That shared history makes the instances cooperate instead of duplicating work. If the same infohash appears in different Arr histories, instances coordinate through atomic SQLite claims and verified-import history. The importer checks only exact hashes that are new or unresolved; it does not fetch or compare a full TorrServer inventory.
 
 The configured target_quality is stored as descriptive metadata from the source instance. It helps preserve which Arr lane selected the release, but it is **not** proof of the actual video resolution. A downstream STRM builder should inspect real stream metadata if the physical quality bucket must be accurate.
 
 ## How candidates are selected
 
-For a normal run, define:
+The v1.4.3 importer does not read a full TorrServer inventory to construct candidates. It uses Arr history and the shared SQLite state.
 
-- **A** — distinct hashes in the source Arr's Grabbed history;
-- **T** — hashes currently present in TorrServer;
-- **I** — hashes in the successful import history.
-- **P** — unresolved, retry-waiting, or exhausted attempts in the shared pending_adds table.
-- **P_due** — pending retry-waiting attempts owned by this instance whose backoff has expired and whose attempt limit is not exhausted.
-- **P_blocked** — all other pending attempts that must not be re-sent yet.
+For one configured Arr instance, define:
 
-Normal candidates are effectively:
+- **A** — distinct usable hashes in that source's Grabbed history;
+- **I** — hashes in the shared successful-import history, confirmed by usable FileStats;
+- **P** — hashes already represented in `pending_adds`, including unresolved, retry-waiting and terminal rows;
+- **P_due** — non-terminal pending hashes owned by this instance whose observation or retry is eligible now, after their deadlines/backoff.
 
-    Candidates = (A − T − I − P_blocked) ∪ P_due
+New candidates are:
 
-Equivalently, due retries are admitted only after the usual Arr-history, TorrServer-membership and successful-import checks, and no other pending claim may be overwritten. The initial HTTP add response does not update I; only a later observable readiness/database-presence check promotes a pending hash into successful import history.
+    New candidates = A − I − P
 
-For an intentional historical resynchronization, --rebuild ignores **I** but still respects TorrServer membership and unresolved pending claims. A due, eligible pending retry remains subject to its attempt limit and backoff.
+Eligible work for the current run is the union of due pending work and new candidates:
 
-This is useful after switching to a fresh TorrServer database or when deliberately restoring all Grabbed items still present in Arr history. It does not erase the SQLite database; it changes the filtering rule for that run.
+    Eligible work = P_due ∪ New candidates
 
-See [Architecture and state model](docs/ARCHITECTURE.md) and [Operations](docs/OPERATIONS.md) for the full logic.
+A hash in **I** is excluded without querying TorrServer, preserving the deliberate-removal safeguard. A terminal `failed` row in **P** is historical state, not active queue work; it is not silently re-armed. A hash claimed by another instance is not claimed or added again. When a pending verification window expires, the hash is deferred for a later run of its owning instance.
+
+Only the hashes admitted into the current instance's five-slot sliding window are queried through exact-hash TorrServer `action=get`. `action=add` is sent only when the exact hash is absent and the persisted retry policy permits another submission. No complete TorrServer list is fetched.
+
+For an intentional historical resynchronization, `--rebuild` ignores **I** for that execution but still uses exact-hash checks and shared pending claims. It does not erase SQLite state or remove the deliberate-removal memory for other hashes.
+
+See [Architecture and state model](docs/ARCHITECTURE.md) and [Operations](docs/OPERATIONS.md) for the full state machine.
 
 ## Blackhole: why it is configured, but not the transport
 
@@ -215,7 +219,7 @@ The current stored data subset includes source instance name, media type, target
 
 **Installed runtime:** torr-arr-importer v1.4.3 on MINI-Ubuntu, at `/opt/torr-arr-importer/importer.py`, SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`.
 
-**CI:** GitHub Actions [run #177](https://github.com/evgendman/arr2torr/actions/runs/48555094503) passed on Python 3.11, 3.12 and 3.14; each job compiled the importer, ran 77 tests and checked the version.
+**CI:** GitHub Actions [run #180](https://github.com/evgendman/arr2torr/actions/runs/48557398239) passed on Python 3.11, 3.12 and 3.14 after the final documentation audit; each job compiled the importer, ran 77 tests and checked the version.
 
 **Production validation (2026-12-10):**
 - Radarr-1080: `submitted=1 added=344 failed=0`; the Bloodsport Prowlarr link was normalized, resolved to a magnet with the expected hash, and then confirmed with usable FileStats.
@@ -223,6 +227,6 @@ The current stored data subset includes source instance name, media type, target
 - Shared SQLite: `integrity_check=ok`; `imports=3746`; `pending_adds=1148`, all terminal `failed` rows; `terminal_events=2`; no active `pending` rows. The detailed source breakdown is in [ROADMAP.md](ROADMAP.md).
 - All four systemd timers are enabled and have future scheduled executions.
 
-**Git publication:** [PR #8](https://github.com/evgendman/arr2torr/pull/8) contains the cumulative v1.4.0–v1.4.3 change set and remains draft on its intermediate base branch pending repository cleanup. No merge, v1.4.3 tag or GitHub Release has been made yet.
+**Git publication:** [PR #8](https://github.com/evgendman/arr2torr/pull/8) contains the cumulative v1.4.0–v1.4.3 change set and remains draft on its intermediate base branch pending repository cleanup. It has not been merged. Tag and GitHub Release metadata should be checked as part of publication; this deployment validation does not establish their current state.
 
 **Open follow-ups, separate from the production correctness gate:** controlled CPU/request-count benchmarks, a v1.3.5 executable A/B comparison (the required old binary is not available in the retained backups), reassessment of 32 historical rows created under the older import-verification rule, and downstream torr2strm/Jellyfin ingestion/playback validation. `FileStats` confirms the arr2torr-to-TorrServer hand-off; it does not prove downstream library generation or playback.
