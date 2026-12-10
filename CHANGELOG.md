@@ -1,18 +1,18 @@
 # Changelog
 
-## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (installed and production-live-validated; 2026-12-10; publication pending)
+## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (installed, production-live-validated and merged to main; tag/release pending; 2026-12-10)
 
 - Normalize recognized Prowlarr `/{indexer_id}/download` links by replacing the non-essential `file` label with `t` before the importer makes its HTTP request.
 - Prevent long Arr release titles from inflating the Prowlarr proxy URL and causing HTTP 414 before the protected source link can be resolved.
 - Preserve the Prowlarr API key, protected indexer link, other query parameters and infohash. Non-Prowlarr URLs and magnet links are unchanged.
 - Apply the same normalization when `resolve_download_url=false`, so the direct TorrServer add path is also protected from overlong Prowlarr URLs.
 - Preserve the full Arr release title in the separate TorrServer `title` field. No Arr history, Grab state, download-client or local media files are changed.
-- **Local and CI validation:** `py_compile` passed; 77 unit tests passed on Python 3.14.4. GitHub Actions [run #183](https://github.com/evgendman/arr2torr/actions/runs/48564296654) passed on Python 3.11, 3.12 and 3.14 (77 tests, compile and version check per job).
+- **Local and CI validation:** `py_compile` passed; 77 unit tests passed on Python 3.14.4. Post-merge GitHub Actions [run #188](https://github.com/evgendman/arr2torr/actions/runs/48569188159) passed on Python 3.11, 3.12 and 3.14 (77 tests, compile and version check per job).
 - **Deployment:** installed on MINI-Ubuntu as `/opt/torr-arr-importer/importer.py`, version 1.4.3, SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. The previous v1.4.2 executable was backed up; no v1.4.3 SQLite schema migration was needed.
 - **Live Prowlarr check:** the Bloodsport Arr history URL was 8,208 characters; replacing only `file` with `t` shortened it to 3,131 characters. Prowlarr returned HTTP 301 to a magnet with the expected infohash. The subsequent Radarr-1080 run accepted Bloodsport and confirmed usable FileStats; no HTTP 414 recurred.
 - **Production profiles:** Radarr-1080 completed its bounded queue with `submitted=1 added=344 failed=0`; Radarr-4K, Sonarr-1080 and Sonarr-4K each completed successfully with `submitted=0 added=0 failed=0`. All four systemd timers are enabled and have future scheduled runs.
 - **Final shared SQLite:** `integrity_check=ok`; imports=3746; pending_adds=1148, all terminal `failed` rows (Radarr-1080=1122, Radarr-4K=1, Sonarr-1080=25); terminal_events=2; no active `pending` rows. The complete validation record is in [ROADMAP.md](ROADMAP.md).
-- **Publication:** PR #8 remains draft and unmerged on its intermediate base branch `feature/bounded-pending-queue-v1.4.2`. A direct Git ref lookup found no `v1.4.3` tag; the GitHub Releases listing was not independently queried.
+- **Publication:** PR #8 was merged into `main` on 2026-12-10 (merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`). The repository workflow now runs the same CI matrix on pushes of tags matching `v*`; the `v1.4.3` tag and GitHub Release will be published after that tag-triggered run succeeds.
 
 
 
@@ -47,7 +47,7 @@
 - Detailed dry-run counters, re-arm audit, trace paths and service-state caveats are recorded in [the MINI-Ubuntu production validation report](docs/VALIDATION-v1.4.1-MINI-Ubuntu-2026-10-31.md) and [ROADMAP.md](ROADMAP.md).
 - **Systemd scheduling:** the Radarr and Sonarr 1080p timers were re-enabled after manual validation and confirmed `enabled` and `active (waiting)` on 2026-10-31 at 22:04:09 +05:00. Both reported next trigger 22:09:09 +05:00; the timer listing contained exactly these two instances. The 4K timers were not touched.
 - **Still outstanding:** controlled CPU/request-count comparisons across idle, pending, small-batch and larger-library workloads, and an executable A/B comparison against v1.3.5.
-- **Publication history:** PR #6 is an intermediate draft now superseded by cumulative PR #8, which includes v1.4.1 behavior plus v1.4.2/v1.4.3. v1.4.1 was not separately released.
+- **Publication history:** PR #6 was closed as a superseded intermediate stage after cumulative PR #8, which includes v1.4.1 behavior plus v1.4.2/v1.4.3, was merged. v1.4.1 was not separately released.
 
 ## torr-arr-importer v1.4.0 — superseded intermediate candidate (not deployed as a standalone release)
 

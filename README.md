@@ -4,7 +4,7 @@
 
 arr2torr is the project and documentation home for **torr-arr-importer**, a polling service that transfers releases selected with **Grab** in Radarr or Sonarr directly to the TorrServer API. It is intended for a media workflow where the user wants to start streaming from TorrServer, then expose those streams to a media library through STRM files or another integration.
 
-**Current deployment (2026-12-10): torr-arr-importer v1.4.3 is installed and production-validated on MINI-Ubuntu.** Installed file: `/opt/torr-arr-importer/importer.py`; SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. GitHub Actions [run #183](https://github.com/evgendman/arr2torr/actions/runs/48564296654) passed compilation, all 77 tests and version check on Python 3.11, 3.12 and 3.14. All four Radarr/Sonarr 1080p/4K timers are enabled and scheduled. The final shared database check returned `integrity_check=ok` with 3,746 confirmed imports and 1,148 terminal `failed` rows; there are no active `pending` rows. The complete validation record is in [ROADMAP.md](ROADMAP.md).
+**Current deployment (2026-12-10): torr-arr-importer v1.4.3 is installed and production-validated on MINI-Ubuntu.** Installed file: `/opt/torr-arr-importer/importer.py`; SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. The pre-merge validation [run #186](https://github.com/evgendman/arr2torr/actions/runs/48565054687) and post-merge validation [run #188](https://github.com/evgendman/arr2torr/actions/runs/48569188159) passed compilation, all 77 tests and version check on Python 3.11, 3.12 and 3.14. All four Radarr/Sonarr 1080p/4K timers are enabled and scheduled. The final shared database check returned `integrity_check=ok` with 3,746 confirmed imports and 1,148 terminal `failed` rows; there are no active `pending` rows. The complete validation record is in [ROADMAP.md](ROADMAP.md).
 
 ## Why this exists
 
@@ -219,7 +219,7 @@ The current stored data subset includes source instance name, media type, target
 
 **Installed runtime:** torr-arr-importer v1.4.3 on MINI-Ubuntu, at `/opt/torr-arr-importer/importer.py`, SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`.
 
-**CI:** GitHub Actions [run #183](https://github.com/evgendman/arr2torr/actions/runs/48564296654) passed on Python 3.11, 3.12 and 3.14 after the final documentation audit; each job compiled the importer, ran 77 tests and checked the version.
+**CI:** Post-merge GitHub Actions [run #188](https://github.com/evgendman/arr2torr/actions/runs/48569188159) passed on Python 3.11, 3.12 and 3.14; each job compiled the importer, ran 77 tests and checked the version.
 
 **Production validation (2026-12-10):**
 - Radarr-1080: `submitted=1 added=344 failed=0`; the Bloodsport Prowlarr link was normalized, resolved to a magnet with the expected hash, and then confirmed with usable FileStats.
@@ -227,6 +227,6 @@ The current stored data subset includes source instance name, media type, target
 - Shared SQLite: `integrity_check=ok`; `imports=3746`; `pending_adds=1148`, all terminal `failed` rows; `terminal_events=2`; no active `pending` rows. The detailed source breakdown is in [ROADMAP.md](ROADMAP.md).
 - All four systemd timers are enabled and have future scheduled executions.
 
-**Git publication:** [PR #8](https://github.com/evgendman/arr2torr/pull/8) contains the cumulative v1.4.0–v1.4.3 change set and remains draft on its intermediate base branch pending repository cleanup. It has not been merged. A direct Git ref lookup found no `v1.4.3` tag; the GitHub Releases listing was not independently queried.
+**Git publication:** [PR #8](https://github.com/evgendman/arr2torr/pull/8) was merged into `main` on 2026-12-10 (merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`). The `v1.4.3` tag and GitHub Release are pending the updated tag-triggered CI run; `.github/workflows/test.yml` now runs on pushes to `main` and matching `v*` tags.
 
 **Closed follow-ups (2026-12-10; not release gates):** optional CPU/request-count benchmarks and a v1.3.5 executable A/B comparison were not performed, and no performance improvement is claimed; the 32 v1.3.3-era rows remain intentionally preserved as legacy history rather than being mass-reclassified; downstream processing was separately exercised end-to-end on 2026-10-21. The 2026-12-10 production validation itself confirms the arr2torr-to-TorrServer hand-off through usable `FileStats`.
