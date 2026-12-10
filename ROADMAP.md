@@ -2,7 +2,7 @@
 
 ## v1.4.3 — Prowlarr proxy URL normalization (installed and production-validated; 2026-12-10)
 
-**Status: v1.4.3 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu and has passed GitHub Actions plus production validation on 2026-12-10. The installed file SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. PR #8 remains draft and no tag or GitHub Release has been published.**
+**Status: v1.4.3 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu and has passed GitHub Actions plus production validation on 2026-12-10. The installed file SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. PR #8 remains draft and unmerged. Direct ref lookup found no `v1.4.3` tag; the GitHub Releases listing was not independently queried.**
 
 ### Problem observed
 
@@ -23,7 +23,7 @@ The issue is not the selected torrent or its infohash. In a controlled check, ch
 - [x] Normalize only recognized Prowlarr proxy URL signatures; preserve every query parameter except `file`.
 - [x] Cover long and short titles, optional reverse-proxy prefixes, non-Prowlarr URLs, magnet URLs, the HTTP pre-request path and the `resolve_download_url=false` add path.
 - [x] Pass `py_compile` and 77 unit tests on Python 3.14.4.
-- [x] Pass GitHub Actions run [#176](https://github.com/evgendman/arr2torr/actions/runs/48546834227) on Python 3.11, 3.12 and 3.14 (77 tests, compile and version check per job).
+- [x] Pass GitHub Actions run [#183](https://github.com/evgendman/arr2torr/actions/runs/48564296654) on Python 3.11, 3.12 and 3.14 (77 tests, compile and version check per job).
 - [x] Install v1.4.3 on MINI-Ubuntu; verify version, SHA-256 and dry-runs before the separately authorized production runs.
 - [x] Validate the normalized Bloodsport Prowlarr URL against the live endpoint and confirm the expected magnet infohash.
 - [x] Run all four production profiles and confirm their service outcomes, shared SQLite integrity and timer schedules.
@@ -408,7 +408,7 @@ Add tests for:
 
 ### 7. Confirm successful additions only after usable TorrServer FileStats are available
 
-**Current status (v1.4.3, 2026-12-10):** successful imports require validated, non-empty `FileStats` for the exact expected infohash. The original strict readiness contract was introduced and live-validated in v1.3.5; v1.4.2/v1.4.3 retain it and add bounded in-run verification, independent verification attempts and exact-hash access. GitHub Actions run [#180](https://github.com/evgendman/arr2torr/actions/runs/48557398239) passed the final 77-test suite on Python 3.11, 3.12 and 3.14. Current host/database validation is recorded at the top of this roadmap.
+**Current status (v1.4.3, 2026-12-10):** successful imports require validated, non-empty `FileStats` for the exact expected infohash. The original strict readiness contract was introduced and live-validated in v1.3.5; v1.4.2/v1.4.3 retain it and add bounded in-run verification, independent verification attempts and exact-hash access. GitHub Actions run [#183](https://github.com/evgendman/arr2torr/actions/runs/48564296654) passed the final 77-test suite on Python 3.11, 3.12 and 3.14. Current host/database validation is recorded at the top of this roadmap.
 
 **Required success contract**
 
