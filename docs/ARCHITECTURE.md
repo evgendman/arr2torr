@@ -41,9 +41,11 @@ In the tested configuration, the Arr field data.downloadUrl often looks like a l
 
     http://127.0.0.1:9696/<indexer-id>/download?apikey=...&link=...
 
-The download endpoint may return an HTTP redirect to a magnet link. The importer follows up to five HTTP redirect hops without treating the credential-bearing URL as the final TorrServer link. Redirect status codes 301, 302, 303, 307 and 308 are supported. If the URL is already a magnet, it is used directly. If a direct HTTP(S) endpoint does not redirect, it is left for TorrServer to consume.
+Before making the request, the importer recognizes the Prowlarr proxy shape `/{indexer-id}/download` with `apikey`, `link` and `file` query parameters and replaces only `file` with Prowlarr's short default value `t`. A full Arr release title in this parameter can make the request target exceed HTTP server limits and cause HTTP 414 before Prowlarr can decrypt and use `link`. The Prowlarr API key, protected `link` and all other query values are preserved. Other direct indexer URLs and magnet links are not rewritten.
 
-The resolved link is passed to TorrServer but is not saved into the custom metadata payload. In particular, the Prowlarr API key embedded in the original URL is not copied into TorrServer data or SQLite.
+The Prowlarr endpoint may return an HTTP redirect to a magnet link. The importer follows up to five HTTP redirect hops. Redirect status codes 301, 302, 303, 307 and 308 are supported. If the URL is already a magnet, it is used directly. If a direct HTTP(S) endpoint does not redirect, it is left for TorrServer to consume. The short `file=t` value may be reflected in Prowlarr's own activity/attachment label; the original Arr release title is still carried separately in the TorrServer `title` field. This does not rename Arr history, trigger a download-client action or create a local torrent file.
+
+The resolved link is not saved into the custom metadata payload or SQLite. For redirect-to-magnet responses, the original Prowlarr API key is not passed onward as the TorrServer `link`.
 
 ## 4. Hash-addressed TorrServer access
 
