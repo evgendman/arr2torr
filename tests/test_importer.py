@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import sys
 import threading
 import tempfile
@@ -119,6 +120,89 @@ class VerificationEvidenceTests(unittest.TestCase):
                 )
 
 class PendingStateTests(unittest.TestCase):
+    def test_three_file_stats_windows_fail_independently_of_add_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            grab = make_grab()
+            db.claim_pending(grab, "radarr-1080", {}, 10)
+            self.assertEqual(db.start_add_attempt(HASH1, 3, 10), 1)
+
+            for expected, expected_state in (
+                (1, "verification_retry_wait"),
+                (2, "verification_retry_wait"),
+                (3, "failed"),
+            ):
+                if expected > 1:
+                    db.conn.execute(
+                        "UPDATE pending_adds SET next_retry_at = ? WHERE hash = ?",
+                        (importer.iso_now(), HASH1),
+                    )
+                    db.conn.commit()
+                    self.assertTrue(db.begin_verification_window(HASH1))
+                state, count = db.complete_verification_timeout(HASH1, 1)
+                self.assertEqual((state, count), (expected_state, expected))
+
+            row = db.pending_rows()[0]
+            self.assertEqual(row["attempt_count"], 1)
+            self.assertEqual(row["verification_attempt_count"], 3)
+            self.assertEqual(row["terminal_reason"], "verification_attempts_exhausted")
+            self.assertIsNone(row["verification_started_at"])
+            db.close()
+
+    def test_v141_database_migrates_in_place_without_resetting_pending_or_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "state.db")
+            db = importer.StateDB(db_path)
+            pending_grab = make_grab(HASH1, 21, "Pending Legacy Movie")
+            imported_grab = make_grab(HASH2, 22, "Imported Legacy Movie")
+            db.claim_pending(pending_grab, "radarr-1080", {"tmdbId": 321}, 120)
+            db.start_add_attempt(HASH1, 3, 120)
+            db.add(imported_grab, "sonarr-1080", {"tmdbId": 654})
+            db.close()
+
+            # Downgrade only the three v1.4.2 columns to emulate a v1.4.1 database.
+            legacy = sqlite3.connect(db_path)
+            for column in (
+                "verification_attempt_count",
+                "verification_started_at",
+                "terminal_reason",
+            ):
+                legacy.execute(f"ALTER TABLE pending_adds DROP COLUMN {column}")
+            legacy.commit()
+            legacy.close()
+
+            migrated = importer.StateDB(db_path)
+            columns = {
+                row["name"]
+                for row in migrated.conn.execute("PRAGMA table_info(pending_adds)").fetchall()
+            }
+            self.assertTrue({
+                "verification_attempt_count", "verification_started_at", "terminal_reason",
+            }.issubset(columns))
+            row = migrated.pending_rows("radarr-1080")[0]
+            self.assertEqual(row["hash"], HASH1)
+            self.assertEqual(row["attempt_count"], 1)
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertIsNone(row["verification_started_at"])
+            self.assertIsNone(row["terminal_reason"])
+            self.assertEqual(migrated.all_hashes(), {HASH2})
+            migrated.close()
+
+    def test_interrupted_verification_recovery_does_not_consume_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            grab = make_grab()
+            db.claim_pending(grab, "radarr-1080", {}, 10)
+            db.begin_verification_window(HASH1)
+            self.assertEqual(db.recover_interrupted_verifications("radarr-1080"), 1)
+            row = db.pending_rows()[0]
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertIsNone(row["verification_started_at"])
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["last_status"], "verification-interrupted-recovered")
+            db.close()
+
     def test_pending_hash_is_not_imported_until_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = importer.StateDB(str(Path(tmp) / "state.db"))
@@ -323,11 +407,14 @@ class BatchVerificationTests(unittest.TestCase):
                 db = importer.StateDB(cfg.state_db)
                 self.assertNotIn(HASH1, db.all_hashes())
                 row = db.pending_rows()[0]
-                self.assertEqual(row["status"], "pending")
+                self.assertEqual(row["status"], "verification_retry_wait")
                 self.assertEqual(row["attempt_count"], 0)
+                self.assertEqual(row["verification_attempt_count"], 1)
+                self.assertIsNotNone(row["next_retry_at"])
                 self.assertEqual(row["tmdb_id"], "123")
                 self.assertEqual(row["last_status"], "verification-timeout-deferred")
                 db.close()
+
     def test_existing_ready_hash_is_recorded_and_not_queried_on_idle_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
@@ -531,35 +618,89 @@ class BatchVerificationTests(unittest.TestCase):
             # missing observation; the next timer run must establish that.
             self.assertEqual(row["missing_observations"], 0)
             db.close()
-    def test_transient_get_error_is_retried_in_the_same_queue_without_add(self):
+    def test_transient_get_error_releases_slot_without_spending_verification_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
             grab = make_grab()
-            clock = FakeClock()
             with (
                 mock.patch.object(importer, "fetch_history", return_value=[grab]),
                 mock.patch.object(
                     importer, "fetch_torrserver_item",
-                    side_effect=[
-                        importer.NetworkError("temporary connection failure"),
-                        ready_record(HASH1),
-                    ],
+                    side_effect=importer.NetworkError("temporary connection failure"),
                 ) as get_mock,
                 mock.patch.object(importer, "fetch_media") as media_mock,
                 mock.patch.object(importer, "add_to_torrserver") as add_mock,
-                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
-                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
             ):
                 rc = importer.run(cfg)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(get_mock.call_count, 2)
+            self.assertEqual(get_mock.call_count, 1)
             media_mock.assert_not_called()
             add_mock.assert_not_called()
             db = importer.StateDB(cfg.state_db)
-            self.assertIn(HASH1, db.all_hashes())
-            self.assertEqual(db.pending_rows(), [])
+            self.assertNotIn(HASH1, db.all_hashes())
+            row = db.pending_rows()[0]
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["attempt_count"], 0)
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertEqual(row["last_status"], "action-get-service-error")
             db.close()
+
+    def test_add_http_400_is_terminal_release_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    side_effect=importer.HttpStatusError(
+                        400, "POST", "http://127.0.0.1:8092/torrents", "error parse link",
+                    ),
+                ),
+                mock.patch.object(importer, "process_radarr_blocklist") as blocklist_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 1)
+
+            blocklist_mock.assert_called_once()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows(cfg.name)[0]
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["attempt_count"], 1)
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertEqual(row["terminal_reason"], "permanent_release_rejection")
+            db.close()
+
+    def test_add_auth_error_is_operational_not_a_release_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    side_effect=importer.HttpStatusError(
+                        401, "POST", "http://127.0.0.1:8092/torrents", "Unauthorized",
+                    ),
+                ),
+                mock.patch.object(importer, "process_radarr_blocklist") as blocklist_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+
+            blocklist_mock.assert_called_once()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows(cfg.name)[0]
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["attempt_count"], 0)
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertIsNone(row["terminal_reason"])
+            self.assertEqual(row["last_status"], "add-service-error")
+            db.close()
+
     def test_rebuild_can_readd_known_hash_but_normal_mode_never_queries_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
@@ -652,7 +793,113 @@ class BatchVerificationTests(unittest.TestCase):
             db.close()
 
 
-    def test_queue_deadlines_are_individual_and_do_not_extend_each_other(self):
+    def test_torrserver_circuit_breaker_stops_repeated_service_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            hashes = [f"{i:040x}" for i in range(1, 8)]
+            grabs = [make_grab(h, i, f"Movie {i}") for i, h in enumerate(hashes, 1)]
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=grabs),
+                mock.patch.object(
+                    importer, "fetch_torrserver_item",
+                    side_effect=importer.NetworkError("TorrServer unavailable"),
+                ) as get_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 3)
+            db = importer.StateDB(cfg.state_db)
+            rows = db.pending_rows(cfg.name)
+            self.assertEqual(len(rows), 3)
+            self.assertTrue(all(row["status"] == "pending" for row in rows))
+            self.assertTrue(all(row["attempt_count"] == 0 for row in rows))
+            self.assertTrue(all(row["verification_attempt_count"] == 0 for row in rows))
+            self.assertTrue(all(row["last_status"] == "action-get-service-error" for row in rows))
+            db.close()
+
+    def test_verification_retry_wait_absence_requires_two_run_observations_before_add(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            db.claim_pending(grab, cfg.name, {}, 10)
+            with db.conn:
+                db.conn.execute(
+                    """
+                    UPDATE pending_adds
+                    SET status='verification_retry_wait',
+                        verification_attempt_count=1,
+                        next_retry_at=?
+                    WHERE hash=?
+                    """,
+                    (importer.iso_now(), HASH1),
+                )
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+            add_mock.assert_not_called()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows(cfg.name)[0]
+            self.assertEqual(row["status"], "verification_retry_wait")
+            self.assertEqual(row["verification_attempt_count"], 1)
+            self.assertEqual(row["missing_observations"], 1)
+            db.close()
+
+    def test_sliding_window_never_has_more_than_five_active_verifications(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            hashes = [f"{i:040x}" for i in range(1, 8)]
+            grabs = [make_grab(h, i, f"Movie {i}") for i, h in enumerate(hashes, 1)]
+            calls = {h: 0 for h in hashes}
+            clock = FakeClock()
+            max_active = []
+
+            original_begin = importer.StateDB.begin_verification_window
+            def tracked_begin(db, torrent_hash):
+                result = original_begin(db, torrent_hash)
+                active = db.conn.execute(
+                    "SELECT COUNT(*) FROM pending_adds "
+                    "WHERE status='pending' AND verification_started_at IS NOT NULL"
+                ).fetchone()[0]
+                max_active.append(active)
+                return result
+
+            def get_item(_cfg, _ts, torrent_hash):
+                calls[torrent_hash] += 1
+                if calls[torrent_hash] == 1:
+                    return {
+                        "hash": torrent_hash, "stat": 1,
+                        "stat_string": "Torrent in db",
+                    }
+                return ready_record(torrent_hash)
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=grabs),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(importer.StateDB, "begin_verification_window", tracked_begin),
+                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
+                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 14)
+            self.assertEqual(max(max_active), 5)
+            self.assertTrue(all(value == 2 for value in calls.values()))
+            db = importer.StateDB(cfg.state_db)
+            self.assertEqual(set(db.all_hashes()), set(hashes))
+            self.assertEqual(db.pending_rows(), [])
+            db.close()
+
+
+[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]    def test_queue_deadlines_are_individual_and_do_not_extend_each_other(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
             grabs = [
@@ -1283,6 +1530,37 @@ state_db = "{Path(tmp) / 'state.db'}"
             finally:
                 db.close()
 
+    def test_verification_terminal_failure_is_blocklisted_without_three_adds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            db = importer.StateDB(cfg.state_db)
+            grab = make_grab(HASH1, 73, "Verification.Failed.Release")
+            db.claim_pending(grab, cfg.name, {"title": "Verification Test"}, 10)
+            db.start_add_attempt(HASH1, cfg.max_add_attempts, 10)
+            with db.conn:
+                db.conn.execute(
+                    """
+                    UPDATE pending_adds
+                    SET status='failed', verification_attempt_count=3,
+                        terminal_reason='verification_attempts_exhausted',
+                        last_error='FileStats unavailable'
+                    WHERE hash=?
+                    """,
+                    (HASH1,),
+                )
+            arr, calls = self.fake_arr([None])
+            try:
+                importer.process_radarr_blocklist(cfg, arr, db)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["method"], "POST")
+                self.assertTrue(calls[0]["url"].endswith("/api/v3/history/failed/73"))
+                row = db.pending_rows(cfg.name)[0]
+                self.assertEqual(row["attempt_count"], 1)
+                self.assertEqual(row["verification_attempt_count"], 3)
+                self.assertEqual(row["radarr_blocklist_status"], "blocked")
+            finally:
+                db.close()
+
     def test_already_ambiguous_request_is_verified_without_resending_post(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg, db = self.make_failed(Path(tmp))
@@ -1521,7 +1799,8 @@ state_db = "{Path(tmp) / 'state.db'}"
                 self.assertEqual(len(calls),1)
                 self.assertEqual(calls[0]["method"],"POST")
                 self.assertTrue(calls[0]["url"].endswith("/api/v3/history/failed/73"))
-                self.assertTrue(calls[0]["api_key"]); self.assertEqual(calls[0]["retry_count"],0)
+
+[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]                self.assertTrue(calls[0]["api_key"]); self.assertEqual(calls[0]["retry_count"],0)
                 row=db.pending_rows(cfg.name)[0]
                 self.assertEqual(row["sonarr_blocklist_status"],"blocked")
                 self.assertEqual(row["sonarr_blocklist_verify_misses"],0)
@@ -1878,3 +2157,5 @@ class NotificationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]
