@@ -12,7 +12,7 @@
 - **Live Prowlarr check:** the Bloodsport Arr history URL was 8,208 characters; replacing only `file` with `t` shortened it to 3,131 characters. Prowlarr returned HTTP 301 to a magnet with the expected infohash. The subsequent Radarr-1080 run accepted Bloodsport and confirmed usable FileStats; no HTTP 414 recurred.
 - **Production profiles:** Radarr-1080 completed its bounded queue with `submitted=1 added=344 failed=0`; Radarr-4K, Sonarr-1080 and Sonarr-4K each completed successfully with `submitted=0 added=0 failed=0`. All four systemd timers are enabled and have future scheduled runs.
 - **Final shared SQLite:** `integrity_check=ok`; imports=3746; pending_adds=1148, all terminal `failed` rows (Radarr-1080=1122, Radarr-4K=1, Sonarr-1080=25); terminal_events=2; no active `pending` rows. The complete validation record is in [ROADMAP.md](ROADMAP.md).
-- **Publication:** PR #8 was merged into `main` on 2026-12-10 (merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`). The repository workflow now runs the same CI matrix on pushes of tags matching `v*`; the `v1.4.3` tag and GitHub Release will be published after that tag-triggered run succeeds.
+- **Publication:** PR #8 was merged into `main` on 2026-12-10 (merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`). The repository workflow now runs the same CI matrix on pushes of tags matching `v*`, verifies that the tag version matches the importer `VERSION`, and automatically publishes a stable GitHub Release from this changelog section after every test job passes. The `v1.4.3` tag itself still needs to be pushed.
 
 
 

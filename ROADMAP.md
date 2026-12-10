@@ -2,7 +2,7 @@
 
 ## v1.4.3 — Prowlarr proxy URL normalization (installed and production-validated; 2026-12-10)
 
-**Status: v1.4.3 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu and passed GitHub Actions plus production validation on 2026-12-10. The installed file SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. PR #8 was merged into `main` on 2026-12-10 as merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`. The version tag and GitHub Release are pending; pushes of `v*` tags now trigger the repository's Python 3.11/3.12/3.14 CI matrix, and the `v1.4.3` tag will be published only after the updated `main` CI succeeds.**
+**Status: v1.4.3 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu and passed GitHub Actions plus production validation on 2026-12-10. The installed file SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. PR #8 was merged into `main` on 2026-12-10 as merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`. The `v1.4.3` tag still needs to be pushed. A push of any `v*` tag triggers the Python 3.11/3.12/3.14 CI matrix, checks that the tag's numeric version matches the importer `VERSION`, and automatically publishes a stable GitHub Release from the matching CHANGELOG section only after every test job passes.**
 
 ### Problem observed
 

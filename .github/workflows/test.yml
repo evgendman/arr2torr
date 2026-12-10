@@ -24,4 +24,52 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Check version
-        run: python src/importer.py --version
+        run: |
+          actual="$(python src/importer.py --version)"
+          echo "Importer version: $actual"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            expected="${GITHUB_REF_NAME#v}"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "Tag version ($expected) does not match importer version ($actual)." >&2
+              exit 1
+            fi
+          fi
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: unittest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish stable release from CHANGELOG.md
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const tag = context.ref.replace(/^refs\\/tags\\//, '');
+            const lines = fs.readFileSync('CHANGELOG.md', 'utf8').split(/\\r?\\n/);
+            const heading = `## torr-arr-importer ${tag} `;
+            const start = lines.findIndex(line => line.startsWith(heading));
+            if (start < 0) {
+              core.setFailed(`CHANGELOG.md has no section for ${tag}`);
+              return;
+            }
+            let end = lines.findIndex((line, index) => index > start && /^## torr-arr-importer /.test(line));
+            if (end < 0) end = lines.length;
+            const body = lines.slice(start + 1, end).join('\\n').trim();
+            if (!body) {
+              core.setFailed(`CHANGELOG.md section for ${tag} is empty`);
+              return;
+            }
+            await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              name: `torr-arr-importer ${tag}`,
+              body,
+              draft: false,
+              prerelease: false,
+            });
