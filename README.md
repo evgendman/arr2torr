@@ -203,6 +203,7 @@ The current stored data subset includes source instance name, media type, target
 
 - [Installation and configuration](docs/INSTALLATION.md)
 - [Architecture and metadata mapping](docs/ARCHITECTURE.md)
+- [Torrent lifecycle and state transitions](docs/TORRENT-LIFECYCLE.md)
 - [Operations, rebuilds and troubleshooting](docs/OPERATIONS.md)
 - [Roadmap and validation status](ROADMAP.md)
 - [Version history](CHANGELOG.md)
