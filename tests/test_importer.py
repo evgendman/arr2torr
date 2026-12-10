@@ -5,6 +5,7 @@ import threading
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +58,94 @@ class FakeClock:
 
     def sleep(self, seconds):
         self.now += seconds
+
+
+class ProwlarrDownloadUrlTests(unittest.TestCase):
+    def make_proxy_url(self, *, path="/7/download", file_value="A very long release title"):
+        query = urlencode([
+            ("apikey", "test-prowlarr-key"),
+            ("link", "protected-link-value+with/slash=="),
+            ("file", file_value),
+            ("extra", "keep this value"),
+        ])
+        return f"http://localhost:9696{path}?{query}"
+
+    def test_long_release_title_is_replaced_with_t_and_other_query_values_survive(self):
+        original = self.make_proxy_url(file_value="Bloodsport | " + ("audio track " * 120))
+        normalized = importer.normalize_prowlarr_download_url(original)
+
+        self.assertNotEqual(normalized, original)
+        self.assertLess(len(normalized), len(original))
+        self.assertEqual(parse_qs(urlsplit(normalized).query), {
+            "apikey": ["test-prowlarr-key"],
+            "link": ["protected-link-value+with/slash=="],
+            "file": ["t"],
+            "extra": ["keep this value"],
+        })
+        self.assertEqual(urlsplit(normalized).path, "/7/download")
+
+    def test_reverse_proxy_prefix_is_supported(self):
+        original = self.make_proxy_url(path="/prowlarr/7/download")
+        normalized = importer.normalize_prowlarr_download_url(original)
+        self.assertEqual(parse_qs(urlsplit(normalized).query)["file"], ["t"])
+        self.assertEqual(urlsplit(normalized).path, "/prowlarr/7/download")
+
+    def test_add_uses_normalized_prowlarr_url_when_resolve_is_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            self.assertFalse(cfg.resolve_download_url)
+            grab = make_grab()
+            grab.data["downloadUrl"] = self.make_proxy_url(
+                file_value="Bloodsport | " + ("audio track " * 120)
+            )
+            client = importer.HttpClient(timeout=5, user_agent="arr2torr-test")
+            expected = importer.normalize_prowlarr_download_url(grab.download_url)
+
+            with mock.patch.object(
+                client,
+                "request_json",
+                return_value={"hash": HASH1, "stat_string": "Torrent added"},
+            ) as request_mock:
+                importer.add_to_torrserver(cfg, client, grab, {})
+
+            payload = request_mock.call_args.kwargs["payload"]
+            self.assertEqual(payload["link"], expected)
+            self.assertEqual(parse_qs(urlsplit(payload["link"]).query)["file"], ["t"])
+
+    def test_non_prowlarr_download_url_is_unchanged(self):
+        urls = [
+            "https://indexer.example/download?file=Long+release+title",
+            "https://indexer.example/7/download?link=opaque&file=Long+release+title",
+            "magnet:?xt=urn:btih:" + HASH1,
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(importer.normalize_prowlarr_download_url(url), url)
+
+    def test_already_short_file_value_is_left_byte_for_byte_unchanged(self):
+        original = self.make_proxy_url(file_value="t")
+        self.assertEqual(importer.normalize_prowlarr_download_url(original), original)
+
+    def test_missing_prowlarr_query_signature_is_not_rewritten(self):
+        original = "http://localhost:9696/7/download?apikey=key&file=Long+title"
+        self.assertEqual(importer.normalize_prowlarr_download_url(original), original)
+
+    def test_resolve_link_uses_shortened_url_before_http_request(self):
+        original = self.make_proxy_url(file_value="Bloodsport | " + ("voice track " * 100))
+        expected_request_url = importer.normalize_prowlarr_download_url(original)
+        magnet = "magnet:?xt=urn:btih:" + HASH1
+        redirect = importer.HTTPError(
+            expected_request_url, 301, "Moved Permanently",
+            {"Location": magnet}, None,
+        )
+        client = importer.HttpClient(timeout=5, user_agent="arr2torr-test")
+        with mock.patch.object(importer.NO_REDIRECT_OPENER, "open", side_effect=redirect) as open_mock:
+            result = client.resolve_link(original)
+
+        self.assertEqual(result, magnet)
+        request = open_mock.call_args.args[0]
+        self.assertEqual(request.full_url, expected_request_url)
+        self.assertEqual(parse_qs(urlsplit(request.full_url).query)["file"], ["t"])
 
 
 
