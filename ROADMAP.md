@@ -44,58 +44,54 @@ The issue is not the selected torrent or its infohash. In a controlled check, ch
 This document separates the installed torr-arr-importer revision, observed live behavior, historical results and remaining validation gates.
 
 
-## v1.4.2 planned — bounded work window and finite FileStats verification
+## v1.4.2 — bounded work window and finite FileStats verification (implemented and production-validated as part of v1.4.3; 2026-12-10)
 
-**Status: implementation prepared in branch `feature/bounded-pending-queue-v1.4.2`; local regression suite passes (70 tests on Python 3.14.4). Not yet CI-validated or deployed.** The MINI-Ubuntu runtime remains v1.4.1 until the SQLite backup/migration, live Radarr-1080 run and production validation are completed.
+**Status: implemented on `feature/bounded-pending-queue-v1.4.2`, CI-validated and deployed.** The 70-test v1.4.2 regression suite passed locally on Python 3.14.4; GitHub Actions [run #175](https://github.com/evgendman/arr2torr/actions/runs/48515421511) passed compilation, tests and version check on Python 3.11, 3.12 and 3.14. The v1.4.2 executable was installed on MINI-Ubuntu and backed up before the v1.4.3 code-only update. Its in-place SQLite state migration is present in the production database; v1.4.3 made no schema changes. The cumulative live validation is recorded below and in the v1.4.3 section above. Draft PR #7 is now an intermediate dependency of PR #8, not an unvalidated implementation.
 
-The v1.4.1 analysis identified three distinct reasons an item may not reach the arr2torr success contract:
+### Problem addressed
 
-1. A synchronous, release-specific rejection occurs before TorrServer creates an active torrent object; the request is rejected and no TorrServer database save occurs.
-2. TorrServer accepts `action=add`, but asynchronous metadata acquisition never completes, so the accepted item may never be persisted to the TorrServer database. Later exact-hash `action=get` observations return 404.
-3. TorrServer has a persistent database record, but arr2torr does not obtain usable `FileStats` within its current in-run verification window. In v1.4.1 this can remain `pending` indefinitely because the timeout does not consume a separate verification-attempt counter.
+The v1.4.1 design could build a large verification set before polling it. Per-hash deadlines could expire before a hash received its first observation, and a sequential carousel could leave an item inactive long enough to interact poorly with TorrServer's idle-cache timeout. A present-but-incomplete database record could also remain pending indefinitely because add attempts and FileStats verification timeouts were not counted independently.
 
-A fourth operational case must not be mistaken for a release failure: arr2torr cannot reliably reach TorrServer because of network, service, rate-limit or configuration problems.
+Service-wide errors were another distinct case: inability to reach TorrServer must not be treated as evidence that an individual release is defective.
 
-### Agreed target rules
+### Implemented behavior
 
-- **Five in-flight items per importer instance.** Use a sliding window across both existing pending hashes and new candidates. Do not build an unbounded queue first. As soon as an item is confirmed, terminally failed or deferred after a bounded verification window, release its slot and admit the next eligible candidate.
-- The cap is per instance, not global. Four concurrent Radarr/Sonarr 1080p/4K instances can therefore have at most 20 active items in aggregate. The shared SQLite claim remains responsible for preventing duplicate work on the same hash; no global semaphore is planned.
-- **Keep add and verification counters independent.** Existing `attempt_count` continues to count only actual TorrServer `action=add` submissions, with a maximum of three. Add a separate persistent `verification_attempt_count`, also limited to three.
-- One verification attempt means one bounded observation window for a present-but-incomplete torrent, with repeated exact-hash `action=get` polls inside that window. Individual GET requests do not each consume attempts.
-- When a verification window expires without usable `FileStats`, increment the verification counter once and release the slot immediately. Attempts one and two enter a distinct persisted `verification_retry_wait` state and are rechecked on the next scheduled run of the owning instance. The third expired window produces terminal `failed`.
-- A present-but-incomplete / DB-only TorrServer record is not re-added simply because a verification window expires. Continue with exact-hash `action=get`; the DB record may be reactivated by TorrServer.
-- Network failures, HTTP 5xx, rate limiting and authentication/configuration errors are unknown service observations, not proof that the release is defective. They do not consume verification attempts and release the active slot. After three consecutive TorrServer API errors in one run, a per-run circuit breaker stops further requests and defers unresolved work; a successful response resets the streak. Service errors must not trigger an Arr release blocklist action.
-- Preserve the existing two-distinct-importer-run HTTP 404 safeguard after an accepted add. A 404 in the same run as the add is ignored; the first missing observation in a later run is not enough to re-add. Once two separate runs confirm absence, use the bounded add-attempt path. The three-add limit still applies only to actual add submissions.
-- Refine synchronous rejection classification. Release-specific permanent input errors (for example, malformed magnet/infohash or invalid torrent content) may become terminal immediately. Authentication, authorization and service configuration errors must be treated as operational failures, not as proof that an individual release is bad.
-- Extend terminal Arr failed-download/blocklist handling to cover exhaustion of either the add-attempt limit or the FileStats verification-attempt limit, and release-specific permanent rejection. Do not trigger it for network or service-wide failures. Keep terminal actions and notifications idempotent.
-- Preserve the successful-import contract: only validated, non-empty `FileStats` for the expected infohash promote a row to `imports`.
+- **Five active hashes per importer instance.** Existing due pending hashes and new candidates share one sliding in-flight window. When a slot is released by success, terminal failure or deferral, the next eligible hash can enter. The limit is per instance; shared SQLite claims prevent duplicate work across the four profiles.
+- **Independent counters.** `attempt_count` counts only actual TorrServer `action=add` submissions (maximum three). `verification_attempt_count` counts expired observation windows for a present-but-incomplete object (maximum three); repeated GET requests within a window do not consume additional attempts.
+- **Bounded verification.** Each hash's `verification_timeout_sec` deadline (default 120 seconds) starts when it enters active verification. Expirations one and two persist `verification_retry_wait` for the next run of the owning instance. Expiration three becomes terminal `failed`. An incomplete object is not blindly re-added.
+- **404 safeguard.** After a previously accepted add, a 404 in the same importer execution is ignored and two missing observations on separate runs are required before the bounded add-retry path.
+- **Operational-error isolation.** Network, 5xx, rate-limit and authentication/configuration errors do not consume add or verification attempts and do not condemn the release. A per-run circuit breaker stops further TorrServer work after three consecutive API errors; success resets the streak.
+- **Crash recovery.** An interrupted active verification window is recovered on the next run without charging a verification attempt.
+- **Terminal handling.** Release-specific permanent rejection and exhausted add or verification limits can enter the native Radarr/Sonarr failed-download/blocklist path. Service-wide errors do not.
+- **Success contract retained.** Only validated, non-empty `FileStats` for the expected infohash move a hash into `imports`.
 
-### Open implementation decisions
+### Acceptance checklist
 
-- v1.4.2 reuses existing per-instance timing settings rather than introducing new values: `verification_timeout_sec` (source default 120 seconds), `verification_poll_interval_sec` (source default 3 seconds) and `retry_backoff_sec` (source default 60 seconds). Active profile values must be checked before the live run.
-- The first implementation opens a circuit breaker after three consecutive API failures within one run; it resets on a successful response and is not persisted across timer runs.
-- On process restart, any persisted active-window marker for that source is cleared and the item is rechecked from the start. An interrupted window does not consume a verification attempt.
+- [x] Implement the five-item sliding window per instance, shared by existing pending work and new candidates.
+- [x] Release a slot immediately on success, terminal failure, timeout/defer or operational service error.
+- [x] Persist independent add and FileStats-verification counters and the `verification_retry_wait` state.
+- [x] Start each verification deadline on entry into active verification; defer timeouts one and two and terminalize timeout three.
+- [x] Preserve the two-separate-run 404 safeguard and deliberate-removal protection.
+- [x] Classify release-specific permanent input errors separately from authentication/configuration and transient service errors.
+- [x] Keep terminal Arr/blocklist actions idempotent and outside the service-error path.
+- [x] Pass 70 local regression tests and GitHub Actions run #175 on Python 3.11, 3.12 and 3.14.
+- [x] Complete production SQLite migration in place and verify integrity; no database reset.
+- [x] Validate the bounded queue against the Radarr-1080 production backlog and then run all other profiles.
 
-### Implementation and acceptance checklist
+### Production confirmation (2026-12-10)
 
-- [x] Implement the five-item sliding window per instance; next candidates enter as slots are released.
-- [x] Persist separate add and FileStats-verification counters and a distinct verification retry state.
-- [x] Start each verification deadline only when the item actually enters active verification.
-- [x] Defer timed-out verification attempts one and two to the next owning-instance run; make timeout three terminal.
-- [x] Release slots on success, terminal failure, timeout/defer and service errors; transient service errors do not consume torrent-failure attempts.
-- [x] Preserve the two-run 404 safeguard, add-attempt limit and deliberate-removal protection.
-- [x] Refine permanent synchronous error classification and terminal Arr/blocklist gating.
-- [x] Add regression coverage for five slots, cross-instance claims, queue progress, verification/add counters, network circuit breaker, crash recovery and terminal handling (70 local tests passed on Python 3.14.4).
-- [x] Add an isolated v1.4.1-to-v1.4.2 SQLite migration-preservation test. Production database migration remains pending deployment.
-- [ ] Run GitHub Actions on supported Python versions.
-- [ ] Back up and migrate the production shared SQLite database in place; verify integrity and row counts.
-- [ ] Live-test only radarr-1080 with temporary diagnostic logs; verify queue progress, FileStats confirmations, slot cap and terminal outcomes before restoring any timers.
+The v1.4.3 production run exercised the inherited v1.4.2 queue. Radarr-1080 began with 345 eligible pending rows: 344 were confirmed with usable FileStats and promoted to `imports`; one previously accepted hash returned 404 in two distinct importer runs and was correctly moved to terminal `failed`, after which the configured Radarr blocklist/notification path ran. The main bounded-queue run lasted 547.21 seconds and reported `submitted=1 added=344 failed=0`; the separate terminalization run handled the single confirmed missing hash.
 
-The detailed lifecycle contract and current-vs-target state transitions are documented in [docs/TORRENT-LIFECYCLE.md](docs/TORRENT-LIFECYCLE.md).
+Radarr-4K, Sonarr-1080 and Sonarr-4K each completed a normal run with `submitted=0 added=0 failed=0`. The three profiles sent no new TorrServer add requests.
+
+Final shared SQLite: `integrity_check=ok`; imports=3746; pending_adds=1148; terminal_events=2. All 1,148 pending_adds rows are terminal `failed` (Radarr-1080=1122, Radarr-4K=1, Sonarr-1080=25, Sonarr-4K=0); there are no active `pending` rows. All four systemd timers are enabled and have future scheduled runs. The 1,148 rows are terminal history, not a live processing queue.
+
+The cumulative final code and Prowlarr normalization are documented in the v1.4.3 section above. The remaining non-blocking measurement follow-ups are listed at the end of the current status record.
+
 
 ## v1.4.1 candidate — shared in-run FileStats verification queue
 
-**Status: v1.4.1 was installed and manually live-validated against production Radarr, Sonarr and SQLite on MINI-Ubuntu (2026-10-31); this is an unreleased candidate on branch `feature/in-run-get-verification-v1.4.1`, and draft PR #6 remains open.** GitHub Actions [run #157](https://github.com/evgendman/arr2torr/actions/runs/41210488097) passed on Python 3.11, 3.12 and 3.14 with 61 tests per version, compilation and version check. The installed file reports `1.4.1` and its Git blob SHA `c9943d92a396882765a92e01cb40d28aa7388777` matches candidate source. Production SQLite was backed up and migrated in place; both manual profile runs completed successfully and the final database integrity check returned `ok`. Representative CPU/request-count comparisons remain incomplete. **Timer activation was subsequently confirmed on 2026-10-31:** both `radarr-1080` and `sonarr-1080` are enabled and `active (waiting)`; the reported next trigger for both was 22:09:09 (+05:00). `systemctl list-timers 'torr-arr-importer@*' --all` listed exactly these two 1080p timers; no 4K timer was enabled or started. No tag or GitHub Release has been published.
+**Historical status (2026-10-31):** v1.4.1 was installed and manually live-validated against production Radarr, Sonarr and SQLite. Its in-run exact-hash verification behavior was subsequently extended by v1.4.2 and remains part of the current v1.4.3 runtime. PR #6 is an intermediate draft now superseded by the cumulative v1.4.3 branch; it is awaiting repository cleanup. GitHub Actions [run #157](https://github.com/evgendman/arr2torr/actions/runs/41210488097) passed on Python 3.11, 3.12 and 3.14 with 61 tests per version, compilation and version check. The installed file reports `1.4.1` and its Git blob SHA `c9943d92a396882765a92e01cb40d28aa7388777` matches candidate source. Production SQLite was backed up and migrated in place; both manual profile runs completed successfully and the final database integrity check returned `ok`. Representative CPU/request-count comparisons remain incomplete. **Timer activation was subsequently confirmed on 2026-10-31:** both `radarr-1080` and `sonarr-1080` are enabled and `active (waiting)`; the reported next trigger for both was 22:09:09 (+05:00). `systemctl list-timers 'torr-arr-importer@*' --all` listed exactly these two 1080p timers; no 4K timer was enabled or started. No tag or GitHub Release has been published.
 
 - Keeps hash-addressed `action=get` and removes full TorrServer inventory polling from ordinary and rebuild processing.
 - Performs the initial exact-hash check and submits eligible adds for all candidates before entering one shared verification carousel.
