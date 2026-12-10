@@ -115,7 +115,7 @@ The shared database coordinates Radarr/Sonarr 1080p/4K instances. If two instanc
 
 A hash confirmed in \`imports\` is not queried again in ordinary mode, regardless of which Arr instance first observed it. If a user deliberately removes that torrent from TorrServer, normal timer runs do not resurrect it because the verified hash remains in SQLite. Use \`--rebuild\` only when intentionally repopulating a clean/new TorrServer or otherwise overriding this safeguard.
 
-The v1.3.3 \`imports\` table did not record the verification method. The candidate does not automatically reclassify old success rows or resurrect missing hashes; the 32 historical rows created under that weaker rule still require separate, cautious reassessment.
+The v1.3.3 \`imports\` table did not record the verification method. The candidate does not automatically reclassify old success rows or resurrect missing hashes; the 32 historical rows created under that weaker rule are deliberately retained as legacy history and are not a current release follow-up.
 
 
 ## 7. Fetch identity metadata from Arr
