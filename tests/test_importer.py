@@ -898,8 +898,7 @@ class BatchVerificationTests(unittest.TestCase):
             self.assertEqual(db.pending_rows(), [])
             db.close()
 
-
-[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]    def test_queue_deadlines_are_individual_and_do_not_extend_each_other(self):
+    def test_queue_deadlines_are_individual_and_do_not_extend_each_other(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
             grabs = [
@@ -1799,8 +1798,7 @@ state_db = "{Path(tmp) / 'state.db'}"
                 self.assertEqual(len(calls),1)
                 self.assertEqual(calls[0]["method"],"POST")
                 self.assertTrue(calls[0]["url"].endswith("/api/v3/history/failed/73"))
-
-[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]                self.assertTrue(calls[0]["api_key"]); self.assertEqual(calls[0]["retry_count"],0)
+                self.assertTrue(calls[0]["api_key"]); self.assertEqual(calls[0]["retry_count"],0)
                 row=db.pending_rows(cfg.name)[0]
                 self.assertEqual(row["sonarr_blocklist_status"],"blocked")
                 self.assertEqual(row["sonarr_blocklist_verify_misses"],0)
@@ -2157,5 +2155,3 @@ class NotificationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]
