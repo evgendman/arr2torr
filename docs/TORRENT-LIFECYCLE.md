@@ -4,7 +4,7 @@
 **Queue/state model:** v1.4.2 bounded verification window, inherited by v1.4.3.  
 **TorrServer behavior examined:** MatriX.145.
 
-This document describes the implemented lifecycle, not a proposed target. Production validation results and remaining non-blocking follow-ups are recorded in [ROADMAP.md](../ROADMAP.md).
+This document describes the implemented lifecycle, not a proposed target. Production validation results and closed scope decisions are recorded in [ROADMAP.md](../ROADMAP.md).
 
 ## 1. What counts as success
 
@@ -138,8 +138,8 @@ The grouped Apprise critical notification is terminal-only. Pending and retry-wa
 | Network / HTTP 5xx / rate-limit / auth error | Deferred unresolved state | No torrent-failure counter | Release; retry later |
 | Release-specific permanent input rejection | `failed` | No artificial add retries | Terminal handling |
 
-## 6. Production validation and remaining boundaries
+## 6. Production validation and scope boundaries
 
 The v1.4.3 runtime, CI and four-profile production results are documented in [ROADMAP.md](../ROADMAP.md). On 2026-12-10 the final shared SQLite check returned `integrity_check=ok`; imports=3746; pending_adds=1148 (all terminal `failed` rows); terminal_events=2; there were no active `pending` rows. All four systemd timers were enabled and had future scheduled executions.
 
-Functional validation confirms the importer-to-TorrServer hand-off and usable FileStats. It does not prove downstream torr2strm file generation, Jellyfin library ingestion or successful playback; those belong to separate validation tasks.
+The 2026-12-10 functional validation confirms the importer-to-TorrServer hand-off and usable FileStats. That batch did not re-test downstream torr2strm file generation, Jellyfin ingestion or playback; the existing end-to-end chain was separately exercised on 2026-10-21. Repeating downstream playback for each importer release is not a publication gate.
