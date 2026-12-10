@@ -1,13 +1,18 @@
 # Changelog
 
-## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (candidate)
+## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (installed and production-live-validated; 2026-12-10; not released)
 
 - Normalize recognized Prowlarr `/{indexer_id}/download` links by replacing the non-essential `file` label with `t` before the importer makes its HTTP request.
 - Prevent long Arr release titles from inflating the Prowlarr proxy URL and causing HTTP 414 before the protected source link can be resolved.
 - Preserve the Prowlarr API key, protected indexer link, other query parameters and infohash. Non-Prowlarr URLs and magnet links are unchanged.
 - Apply the same normalization when `resolve_download_url=false`, so the direct TorrServer add path is also protected from overlong Prowlarr URLs.
 - Preserve the full Arr release title in the separate TorrServer `title` field. No Arr history, Grab state, download-client or local media files are changed.
-- **Local validation:** `py_compile` passed and 77 unit tests passed on Python 3.14.4. GitHub Actions matrix and MINI-Ubuntu deployment remain pending.
+- **Local and CI validation:** `py_compile` passed; 77 unit tests passed on Python 3.14.4. GitHub Actions [run #176](https://github.com/evgendman/arr2torr/actions/runs/48546834227) passed on Python 3.11, 3.12 and 3.14 (77 tests, compile and version check per job).
+- **Deployment:** installed on MINI-Ubuntu as `/opt/torr-arr-importer/importer.py`, version 1.4.3, SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. The previous v1.4.2 executable was backed up; no v1.4.3 SQLite schema migration was needed.
+- **Live Prowlarr check:** the Bloodsport Arr history URL was 8,208 characters; replacing only `file` with `t` shortened it to 3,131 characters. Prowlarr returned HTTP 301 to a magnet with the expected infohash. The subsequent Radarr-1080 run accepted Bloodsport and confirmed usable FileStats; no HTTP 414 recurred.
+- **Production profiles:** Radarr-1080 completed its bounded queue with `submitted=1 added=344 failed=0`; Radarr-4K, Sonarr-1080 and Sonarr-4K each completed successfully with `submitted=0 added=0 failed=0`. All four systemd timers are enabled and have future scheduled runs.
+- **Final shared SQLite:** `integrity_check=ok`; imports=3746; pending_adds=1148, all terminal `failed` rows (Radarr-1080=1122, Radarr-4K=1, Sonarr-1080=25); terminal_events=2; no active `pending` rows. The complete validation record is in [ROADMAP.md](ROADMAP.md).
+- **Publication:** PR #8 remains draft on base branch `feature/bounded-pending-queue-v1.4.2`; no merge, tag or GitHub Release has been made.
 
 
 
