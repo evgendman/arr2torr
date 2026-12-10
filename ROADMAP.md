@@ -1,8 +1,8 @@
 # Roadmap
 
-## v1.4.3 planned — normalize Prowlarr proxy URLs before resolving
+## v1.4.3 — Prowlarr proxy URL normalization (installed and production-validated; 2026-12-10)
 
-**Status: implementation prepared in branch `feature/prowlarr-file-url-shortening-v1.4.3`; 77 unit tests pass locally on Python 3.14.4. GitHub Actions and MINI-Ubuntu deployment remain pending. The installed v1.4.2 binary is unchanged.**
+**Status: v1.4.3 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu and has passed GitHub Actions plus production validation on 2026-12-10. The installed file SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. PR #8 remains draft and no tag or GitHub Release has been published.**
 
 ### Problem observed
 
@@ -20,12 +20,24 @@ The issue is not the selected torrent or its infohash. In a controlled check, ch
 
 ### Acceptance checklist
 
-- [x] Normalize only Prowlarr proxy URL signatures; preserve every query parameter except `file`.
-- [x] Cover long and short titles, optional reverse-proxy prefixes, non-Prowlarr URLs, magnet URLs, the HTTP pre-request path and the `resolve_download_url=false` add path (77 local tests pass on Python 3.14.4).
-- [x] Run `py_compile` and 77 local unit tests on Python 3.14.4.
-- [ ] Run GitHub Actions on Python 3.11, 3.12 and 3.14.
-- [ ] Deploy the candidate binary to MINI-Ubuntu without enabling any importer timer; verify version/hash and a Radarr-1080 dry-run.
-- [ ] Keep all four importer timers disabled until a separately approved live run.
+- [x] Normalize only recognized Prowlarr proxy URL signatures; preserve every query parameter except `file`.
+- [x] Cover long and short titles, optional reverse-proxy prefixes, non-Prowlarr URLs, magnet URLs, the HTTP pre-request path and the `resolve_download_url=false` add path.
+- [x] Pass `py_compile` and 77 unit tests on Python 3.14.4.
+- [x] Pass GitHub Actions run [#176](https://github.com/evgendman/arr2torr/actions/runs/48546834227) on Python 3.11, 3.12 and 3.14 (77 tests, compile and version check per job).
+- [x] Install v1.4.3 on MINI-Ubuntu; verify version, SHA-256 and dry-runs before the separately authorized production runs.
+- [x] Validate the normalized Bloodsport Prowlarr URL against the live endpoint and confirm the expected magnet infohash.
+- [x] Run all four production profiles and confirm their service outcomes, shared SQLite integrity and timer schedules.
+
+### MINI-Ubuntu deployment and production validation (2026-12-10)
+
+- **Installed artifact:** `/opt/torr-arr-importer/importer.py`, version 1.4.3, SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. The previous v1.4.2 file was retained at `/var/backups/torr-arr-importer/importer.py.v1.4.2-20261210T123634Z`. The shared SQLite database was kept in place; v1.4.3 required no schema migration.
+- **CI:** [GitHub Actions run #176](https://github.com/evgendman/arr2torr/actions/runs/48546834227) completed successfully on Python 3.11, 3.12 and 3.14. Each job compiled the importer, ran the 77-test suite and checked the version.
+- **Real Prowlarr URL:** Radarr history ID 1907 (Bloodsport) had an 8,208-character download URL. v1.4.3 changed only `file` to `t`, producing a 3,131-character request. The live Prowlarr GET returned HTTP 301 to a magnet; the infohash matched the Arr history hash. The query's other parts remained unchanged.
+- **Radarr-1080 live queue:** the production run lasted 547.21 seconds and reported `submitted=1 added=344 failed=0 pending=1148`. The Bloodsport candidate was accepted and then confirmed with usable FileStats. The 344 verified items were promoted to `imports`; no HTTP 414 recurred. A later separate timer run observed one previously accepted hash missing in two distinct runs, correctly made it terminal, and invoked the configured Radarr blocklist/notification path.
+- **Other production profiles:** Radarr-4K completed with `submitted=0 added=0 failed=0` (10 unique history hashes, 9 already in import history); Sonarr-1080 completed with `submitted=0 added=0 failed=0` (233 unique hashes, 208 already in import history); Sonarr-4K completed with `submitted=0 added=0 failed=0` (16 unique hashes, all 16 already in import history). The three runs made no new TorrServer add submissions.
+- **Final shared SQLite check:** `PRAGMA integrity_check=ok`; `imports=3746`; `pending_adds=1148`; `terminal_events=2`. Every row returned by the source/status breakdown was terminal `failed`: Radarr-1080=1122, Radarr-4K=1, Sonarr-1080=25; Sonarr-4K=0. There were no rows with status `pending`. Thus the 1,148 `pending_adds` rows are terminal history, not a live work queue.
+- **Timers:** all four systemd timers are enabled and have future scheduled runs. The first re-enable of the three older timers showed them elapsed because the original `OnBootSec` event had passed and their service activation anchor was stale. After one normal service invocation per profile, `systemctl list-timers` showed a future next trigger for each timer. No timer unit configuration was changed.
+- **Operational boundary:** this validates arr2torr's Prowlarr resolution, TorrServer add and FileStats confirmation path. It does not claim that downstream torr2strm/Jellyfin file generation or playback was tested.
 
 
 
