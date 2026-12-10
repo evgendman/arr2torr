@@ -61,9 +61,9 @@ jobs:
               await github.rest.git.getRef({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                ref: \`tags/\${tag}\`,
+                ref: 'tags/' + tag,
               });
-              core.setFailed(\`Refusing to overwrite existing tag \${tag}\`);
+              core.setFailed('Refusing to overwrite existing tag ' + tag);
               return;
             } catch (error) {
               if (error.status !== 404) throw error;
@@ -72,24 +72,24 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               tag,
-              message: \`torr-arr-importer \${tag}\`,
+              message: 'torr-arr-importer ' + tag,
               object: context.sha,
               type: 'commit',
             });
             await github.rest.git.createRef({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              ref: \`refs/tags/\${tag}\`,
+              ref: 'refs/tags/' + tag,
               sha: tagObject.data.sha,
             });
-            core.info(\`Created annotated \${tag} at \${context.sha}\`);
+            core.info('Created annotated ' + tag + ' at ' + context.sha);
             await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'test.yml',
               ref: tag,
             });
-            core.info(\`Dispatched CI for \${tag}\`);
+            core.info('Dispatched CI for ' + tag);
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
