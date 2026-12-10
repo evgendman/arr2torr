@@ -1,8 +1,8 @@
 # Torrent lifecycle and state transitions
 
-**Status:** design reference, reviewed 2026-12-10.  
+**Status:** lifecycle reference and v1.4.2 implementation record, reviewed 2026-12-10.  
 **Runtime baseline:** torr-arr-importer v1.4.1 with TorrServer MatriX.145.  
-**Target:** the bounded-work and finite-verification changes planned for arr2torr v1.4.2.
+**Implementation:** prepared in feature/bounded-pending-queue-v1.4.2; 70 local tests pass on Python 3.14.4. It has not yet been installed or live-validated on MINI-Ubuntu.
 
 This document is the lifecycle reference for one Arr Grabbed release as it moves through arr2torr, TorrServer and the shared importer database. It deliberately separates the behavior that exists in v1.4.1 from the agreed target behavior; planned rules below are not claims about the currently deployed implementation.
 
@@ -145,11 +145,18 @@ A failed read caused by a connection timeout, network failure, HTTP 5xx or rate 
 - Do not increment `verification_attempt_count` for such an observation.
 - Release the active slot and defer that hash for a later run instead of letting it occupy one of the five slots indefinitely.
 - Do not turn a service-wide outage or credential/configuration problem into a release-specific Arr blocklist decision.
-- Repeated service-wide failures should be logged as an operational condition; implementation should avoid needlessly issuing the same failing requests for every candidate.
+- After three consecutive TorrServer API errors in one importer run, the per-run circuit breaker opens: remaining active windows are released/deferred without attempt increments, and no further candidates are sent to TorrServer in that run. Any successful TorrServer response resets the consecutive-error counter. The breaker is not persisted between timer runs.
 
-For an interrupted importer process, persisted work must be recoverable and must not leave a slot permanently reserved. Crash recovery must not silently count an attempt unless a real bounded verification window expired; the implementation must persist enough timing/lease information to make this distinction.
+On startup, the importer clears any persisted active-window marker for the current source and resumes the hash from a fresh bounded window. An interrupted window does not consume a verification attempt. This deliberately prefers an extra verification window over treating a process/service interruption as proof that the torrent is defective.
 
-### 4.5 Missing hash remains a different branch
+### 4.5 Repeated service errors and per-run circuit breaker
+
+- Three consecutive TorrServer API failures open the circuit for the current importer execution.
+- A successful exact-hash response (including a valid HTTP 404 observation) resets the consecutive-error streak.
+- When the circuit opens, all active verification slots are released and deferred without incrementing `verification_attempt_count`; remaining candidates are left unclaimed for the next run.
+- The circuit does not persist across timer runs. It is a request-storm guard, not a long-lived service-disable flag.
+
+### 4.6 Missing hash remains a different branch
 
 HTTP 404 after a previously accepted add is not a present-but-incomplete verification timeout. Preserve the existing deliberate-removal safeguard:
 
@@ -161,7 +168,7 @@ HTTP 404 after a previously accepted add is not a present-but-incomplete verific
 
 A `verification_retry_wait` item that is later found absent must transition to this missing-hash/add-retry branch; it must not stay forever in verification retry.
 
-### 4.6 Synchronous rejection must be classified by cause
+### 4.7 Synchronous rejection must be classified by cause
 
 A synchronous TorrServer rejection before a torrent object is created is different from asynchronous metadata acquisition failure. A malformed magnet, invalid infohash, unsupported link or invalid torrent file can be a release-specific permanent failure.
 
@@ -173,7 +180,7 @@ However, not every non-retryable HTTP 4xx proves that a release is bad. For exam
 
 The current v1.4.1 classifier treats non-retryable 4xx as permanent at the pending-row level. Tightening the distinction above is part of the target work.
 
-### 4.7 Terminal handling and Arr replacement search
+### 4.8 Terminal handling and Arr replacement search
 
 A terminal release-specific failure should reach the existing Radarr/Sonarr native failed-download handling and blocklist/search behavior when enabled. The terminal trigger must cover either:
 
@@ -236,7 +243,7 @@ Acceptance tests must cover:
 12. A third verification timeout triggers the native Arr terminal path exactly once, even if `attempt_count` is less than three.
 13. Confirmed imports remain protected from automatic resurrection after deliberate TorrServer removal.
 
-Before implementation, select and document the per-window timeout and polling interval, define the operational circuit-breaker behavior for a TorrServer-wide outage, and decide the exact crash-recovery semantics for an interrupted verification window.
+Current implementation reuses the existing per-profile timing configuration (source defaults: 120-second verification window, 3-second polling interval and 60-second retry backoff). Before production deployment, verify the live Radarr-1080 values and inspect the first run's elapsed time and request cadence.
 
 ## 8. Related design records
 
