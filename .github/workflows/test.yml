@@ -35,7 +35,7 @@ jobs:
             fi
           fi
 
-  create-v1.4.3-tag:
+  create-v143-tag:
     name: Create v1.4.3 tag and dispatch tag validation
     if: github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release: trigger one-time v1.4.3 tag publication'
     needs: unittest
