@@ -16,7 +16,7 @@
 
 
 
-## torr-arr-importer v1.4.2 — bounded queue candidate (installed on MINI-Ubuntu; not yet released)
+## torr-arr-importer v1.4.2 — bounded queue (implemented; production-validated through v1.4.3; 2026-12-10; not released separately)
 
 - Replace the v1.4.1 build-then-poll queue with a sliding in-flight window capped at five unresolved torrents per importer instance. Existing pending rows are prioritized; each freed slot admits the next candidate immediately.
 - Start each verification deadline only when the item enters active verification. Poll unresolved hashes round-robin within the five-item window, avoiding the long serial queue that could outlive TorrServer's idle-cache timeout.
@@ -28,7 +28,7 @@
 - Extend Radarr/Sonarr terminal handling to include three exhausted FileStats verification windows even when fewer than three add calls were needed.
 - Add in-place migration of three `pending_adds` columns: `verification_attempt_count`, `verification_started_at` and `terminal_reason`. No schema reset or state database replacement is performed.
 - **Local validation:** 70 unit tests passed on Python 3.14.4; `py_compile` and `git diff --check` passed. Tests include five-slot queue cap, independent add/verification limits, v1.4.1 SQLite migration preservation, service circuit breaker, retry recovery and terminal Arr handling.
-- **Deployment status:** v1.4.2 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu. The production SQLite migration is complete and `integrity_check=ok`; GitHub Actions passed on Python 3.11, 3.12 and 3.14. Three isolated `radarr-1080` manual runs have exercised the bounded queue; the full backlog validation remains incomplete. All four importer timers remain disabled.
+- **Deployment and production validation:** v1.4.2 was installed on MINI-Ubuntu and its additive SQLite migration was completed in place. The installed v1.4.2 executable was retained at `/var/backups/torr-arr-importer/importer.py.v1.4.2-20261210T123634Z` before the v1.4.3 code-only update. The inherited bounded queue then processed the Radarr-1080 backlog during v1.4.3 validation: 344 pending hashes reached usable FileStats and one confirmed missing hash was terminalized after two separate-run 404 observations. All four profiles completed; final SQLite integrity is `ok`, with no active pending rows. CI run [#175](https://github.com/evgendman/arr2torr/actions/runs/48515421511) passed on Python 3.11, 3.12 and 3.14. All four importer timers are enabled and scheduled.
 
 
 ## torr-arr-importer v1.4.1 — installed and production-live-validated on MINI-Ubuntu (2026-10-31); not released
