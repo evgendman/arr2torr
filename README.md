@@ -4,7 +4,7 @@
 
 arr2torr is the project and documentation home for **torr-arr-importer**, a polling service that transfers releases selected with **Grab** in Radarr or Sonarr directly to the TorrServer API. It is intended for a media workflow where the user wants to start streaming from TorrServer, then expose those streams to a media library through STRM files or another integration.
 
-**torr-arr-importer v1.3.5 is deployed and live-validated on MINI-Ubuntu (2026-10-29).** GitHub Actions [run #139](https://github.com/evgendman/arr2torr/actions/runs/40844001781) passed on Python 3.11 and 3.12 with 56 tests per version, compilation and version check. Both Radarr and Sonarr terminal-failure blocklisting have now been exercised in live logs; see [Roadmap](ROADMAP.md) for observed results and remaining unrelated checks.
+**Current deployment (2026-12-10): torr-arr-importer v1.4.3 is installed and production-validated on MINI-Ubuntu.** Installed file: `/opt/torr-arr-importer/importer.py`; SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. GitHub Actions [run #183](https://github.com/evgendman/arr2torr/actions/runs/48564296654) passed compilation, all 77 tests and version check on Python 3.11, 3.12 and 3.14. All four Radarr/Sonarr 1080p/4K timers are enabled and scheduled. The final shared database check returned `integrity_check=ok` with 3,746 confirmed imports and 1,148 terminal `failed` rows; there are no active `pending` rows. The complete validation record is in [ROADMAP.md](ROADMAP.md).
 
 ## Why this exists
 
@@ -56,31 +56,37 @@ With the usual five-minute timer, a successfully grabbed release is normally tra
 - Identifies each torrent by its BitTorrent infohash (the history field data.torrentInfoHash).
 - Handles the paginated /api/v3/history response and scans available history on each run, so it does not rely on a fragile “last processed timestamp”.
 - Deduplicates repeated history records for the same infohash, keeping the newest record.
-- Reads the current TorrServer torrent list and compares hashes before adding anything.
+- Checks only relevant hashes through exact-hash TorrServer `action=get`; ordinary and rebuild processing do not fetch the full TorrServer inventory.
 - Resolves the Arr history data.downloadUrl. In the tested Prowlarr setup, this URL redirects to the original magnet link.
 - Adds the torrent through TorrServer's /torrents API, including the Arr title, media category and a safe subset of Arr metadata in data.
 - Uses one shared SQLite database across all importer instances for verified imports and restart-safe pending attempts.
-- Treats the initial add response and exact-hash membership in `action=list` as intermediate signals; success requires usable `FileStats` for that hash.
-- Submits candidates first and verifies the batch with one polling loop and per-hash deadlines rather than serially waiting for each add.
-- Retries unverified attempts with bounded exponential backoff and avoids resending hashes that are still pending on TorrServer.
+- Requires usable `FileStats` for the exact hash before recording a successful import; an HTTP acknowledgement or status string alone is not success.
+- Atomically claims new hashes in shared SQLite and checks only relevant exact hashes with TorrServer `action=get`; ordinary and rebuild processing do not call `action=list`.
+- Uses a sliding verification window of at most five in-flight hashes per importer instance, shared by due pending items and new candidates. A freed slot is immediately reused; a slow hash does not hold up the remaining queue.
+- Gives each hash its own `verification_timeout_sec` deadline (default 120 seconds). The first two expired windows enter `verification_retry_wait`; the third becomes terminal `failed`. Read-only GET polls do not consume add attempts.
+- Defers service/network failures without charging torrent-failure counters and opens a per-run circuit breaker after three consecutive TorrServer API errors.
+- Recognizes long Prowlarr `/{indexer_id}/download` proxy URLs and shortens only the non-essential `file` query value to `t`, preserving the protected link and other parameters.
+- Disables automatic HTTP retries for the side-effecting `action=add`; bounded retries are governed by the persistent SQLite state machine.
 - Supports non-mutating --dry-run, deliberate --rebuild, and explicit --retry-failed for exhausted unverified attempts.
-- For Radarr and Sonarr, can send terminal TorrServer add/verification failures to the respective native failed-download handling and blocklist once max_add_attempts is exhausted; independently configurable per instance.
+- For Radarr and Sonarr, sends eligible terminal release-specific failures to the respective native failed-download/blocklist path after add-attempt exhaustion, verification-attempt exhaustion or a permanent release-specific rejection; independently configurable per instance.
 - Uses separate per-instance configuration and lock files, while sharing the import-history database.
 - Redacts API-key-like URL parameters from logs and exceptions.
 
-## Asynchronous add verification (v1.1.0)
+## Asynchronous add verification and bounded retries (v1.4.3)
 
-TorrServer may acknowledge an add request before its background metadata acquisition completes. An expected hash in the initial response is therefore not treated as final success.
+TorrServer may acknowledge an add request before metadata acquisition completes. The immediate response is inspected, but only a validated, non-empty `FileStats` structure for the exact expected infohash can confirm success. An HTTP 200 response, an echoed hash, or a status such as `Torrent added`, `Torrent working` or `Torrent in db` is not sufficient.
 
-The importer persists a pending attempt before the add request, submits eligible releases first, then polls TorrServer at a configurable interval. Every pending hash has its own deadline. In v1.3.5, the exact hash must expose a non-empty, usable `FileStats` list before it is recorded as a successful import. Entries need positive unique file IDs and unique safe relative paths. If a hash is present but incomplete, the importer inspects the live object with `action=get` rather than blindly sending another add; a DB-only `Torrent in db` record gets a bounded metadata-activation request before polling continues. The immediate response and list membership are not final success.
+The importer checks eligible existing pending hashes and new Arr candidates through exact-hash `action=get`. It submits `action=add` only when the hash is absent and the retry policy allows it. Existing due pending work is prioritized. Each importer instance runs a sliding window capped at five active hashes; when one hash succeeds, reaches terminal failure or is deferred, its slot is released for the next candidate.
 
-Pending attempts live in the shared SQLite table pending_adds and do not contain the credential-bearing download URL. After a process restart, they are reconciled against TorrServer before retrying. Failures use bounded exponential backoff and stop automatically after the configured attempt limit; --retry-failed explicitly re-queues exhausted, never-confirmed attempts for the selected Arr instance.
+Each active hash has its own `verification_timeout_sec` deadline (default 120 seconds). One expired observation window increments `verification_attempt_count` once. The first two expired windows persist `verification_retry_wait` for the next run of the owning instance; the third produces terminal `failed`. This counter is separate from `attempt_count`, which increments only for an actual TorrServer `action=add` submission (maximum three). Repeated GET polls do not consume either add attempts or multiple verification attempts.
 
-Verification means TorrServer exposes usable `FileStats` for the exact hash. Mere list membership does not confirm file structure or downstream readiness. Older successful-import records that are absent from TorrServer remain protected from automatic resurrection; because v1.3.3 did not store verification provenance, pre-existing success rows are not automatically reclassified. Use `--rebuild` only when deliberately repopulating missing historical entries.
+A present-but-incomplete object is never blindly re-added. In TorrServer MatriX.145, `action=get` can trigger asynchronous recovery of a database-only object; subsequent reads can observe the transition. After a previously accepted add, two HTTP 404 observations on separate importer runs are required before the bounded add-retry path is considered. A 404 in the same run as the add is not counted toward that threshold.
 
-Default verification settings are verification_timeout_sec = 120, verification_poll_interval_sec = 3.0, retry_backoff_sec = 60 (doubling per failed attempt, capped at one hour), and max_add_attempts = 3. Compare the timeout with the TorrentDisconnectTimeout setting of the installed TorrServer build.
+Network, authorization, configuration and service-wide errors are not evidence that a selected release is defective. They do not consume add or verification attempts; after three consecutive TorrServer API errors in one run, the circuit breaker defers remaining work until a later run. A process interruption also does not charge a verification attempt for an unfinished window.
 
-## Final-failure Apprise notifications (introduced in v1.3.2; retained in v1.3.5)
+Only usable, non-empty `FileStats` for the exact hash can create a successful-import record. Entries must have positive unique file IDs and unique safe relative paths. Confirmed hashes are not queried again during ordinary runs, preserving the safeguard against resurrecting torrents deliberately removed by the user. `--rebuild` remains the explicit operator-controlled exception.
+
+## Final-failure Apprise notifications (introduced in v1.3.2; retained in v1.4.3)
 
 Notifications are opt-in and use the shared Apprise API; arr2torr never stores Telegram tokens, chat IDs or topic IDs. **There are no Telegram messages while an item is still waiting for an automatic add/verification retry.** The importer waits until the failure is terminal (all configured add attempts are exhausted, or a permanent error makes retry impossible).
 
@@ -141,32 +147,36 @@ Each instance has its own TOML configuration, systemd service/timer instance, lo
 
     /var/lib/torr-arr-importer/state.db
 
-That shared history makes the instances cooperate instead of duplicating work. If the same infohash appears in different Arr histories, instances coordinate through the shared pending-add table as well as the TorrServer inventory, reducing duplicate requests even when per-instance timers overlap.
+That shared history makes the instances cooperate instead of duplicating work. If the same infohash appears in different Arr histories, instances coordinate through atomic SQLite claims and verified-import history. The importer checks only exact hashes that are new or unresolved; it does not fetch or compare a full TorrServer inventory.
 
 The configured target_quality is stored as descriptive metadata from the source instance. It helps preserve which Arr lane selected the release, but it is **not** proof of the actual video resolution. A downstream STRM builder should inspect real stream metadata if the physical quality bucket must be accurate.
 
 ## How candidates are selected
 
-For a normal run, define:
+The v1.4.3 importer does not read a full TorrServer inventory to construct candidates. It uses Arr history and the shared SQLite state.
 
-- **A** — distinct hashes in the source Arr's Grabbed history;
-- **T** — hashes currently present in TorrServer;
-- **I** — hashes in the successful import history.
-- **P** — unresolved, retry-waiting, or exhausted attempts in the shared pending_adds table.
-- **P_due** — pending retry-waiting attempts owned by this instance whose backoff has expired and whose attempt limit is not exhausted.
-- **P_blocked** — all other pending attempts that must not be re-sent yet.
+For one configured Arr instance, define:
 
-Normal candidates are effectively:
+- **A** — distinct usable hashes in that source's Grabbed history;
+- **I** — hashes in the shared successful-import history, confirmed by usable FileStats;
+- **P** — hashes already represented in `pending_adds`, including unresolved, retry-waiting and terminal rows;
+- **P_due** — non-terminal pending hashes owned by this instance whose observation or retry is eligible now, after their deadlines/backoff.
 
-    Candidates = (A − T − I − P_blocked) ∪ P_due
+New candidates are:
 
-Equivalently, due retries are admitted only after the usual Arr-history, TorrServer-membership and successful-import checks, and no other pending claim may be overwritten. The initial HTTP add response does not update I; only a later observable readiness/database-presence check promotes a pending hash into successful import history.
+    New candidates = A − I − P
 
-For an intentional historical resynchronization, --rebuild ignores **I** but still respects TorrServer membership and unresolved pending claims. A due, eligible pending retry remains subject to its attempt limit and backoff.
+Eligible work for the current run is the union of due pending work and new candidates:
 
-This is useful after switching to a fresh TorrServer database or when deliberately restoring all Grabbed items still present in Arr history. It does not erase the SQLite database; it changes the filtering rule for that run.
+    Eligible work = P_due ∪ New candidates
 
-See [Architecture and state model](docs/ARCHITECTURE.md) and [Operations](docs/OPERATIONS.md) for the full logic.
+A hash in **I** is excluded without querying TorrServer, preserving the deliberate-removal safeguard. A terminal `failed` row in **P** is historical state, not active queue work; it is not silently re-armed. A hash claimed by another instance is not claimed or added again. When a pending verification window expires, the hash is deferred for a later run of its owning instance.
+
+Only the hashes admitted into the current instance's five-slot sliding window are queried through exact-hash TorrServer `action=get`. `action=add` is sent only when the exact hash is absent and the persisted retry policy permits another submission. No complete TorrServer list is fetched.
+
+For an intentional historical resynchronization, `--rebuild` ignores **I** for that execution but still uses exact-hash checks and shared pending claims. It does not erase SQLite state or remove the deliberate-removal memory for other hashes.
+
+See [Architecture and state model](docs/ARCHITECTURE.md) and [Operations](docs/OPERATIONS.md) for the full state machine.
 
 ## Blackhole: why it is configured, but not the transport
 
@@ -189,7 +199,7 @@ The Prowlarr URL can contain its API key. The importer resolves the redirect and
 | Sonarr history | GET /api/v3/history?page=1&pageSize=1000&sortKey=date&sortDirection=descending | Find Grabbed series releases |
 | Radarr media details | GET /api/v3/movie/{movieId} | Resolve IMDb/TMDb identity and related metadata |
 | Sonarr series details | GET /api/v3/series/{seriesId} | Resolve IMDb/TMDb/TVDb identity and related metadata |
-| TorrServer list | POST /torrents with {"action":"list"} | Snapshot existing infohashes |
+| TorrServer get | POST /torrents with {"action":"get","hash":"..."} | Inspect one new or unresolved infohash; no full library snapshot |
 | TorrServer add | POST /torrents with {"action":"add",...} | Add a torrent and preserve metadata |
 
 The Arr API key is sent in the X-Api-Key header. The exact download URL is used only to obtain the magnet/direct torrent link; it is not stored in TorrServer data.
@@ -200,20 +210,23 @@ The current stored data subset includes source instance name, media type, target
 
 - [Installation and configuration](docs/INSTALLATION.md)
 - [Architecture and metadata mapping](docs/ARCHITECTURE.md)
+- [Torrent lifecycle and state transitions](docs/TORRENT-LIFECYCLE.md)
 - [Operations, rebuilds and troubleshooting](docs/OPERATIONS.md)
 - [Roadmap and validation status](ROADMAP.md)
 - [Version history](CHANGELOG.md)
 
-The installed and verified runtime is **torr-arr-importer v1.3.5**. It uses Python 3.11+ and the standard library; it does not require external Python packages. The live Radarr and Sonarr terminal-failure blocklist paths are confirmed; GitHub PR #4 remains open and no v1.3.5 tag or GitHub Release has been published yet.
+## Current runtime and publication status
 
-## Related project: STRM/NFO library generation
+**Installed runtime:** torr-arr-importer v1.4.3 on MINI-Ubuntu, at `/opt/torr-arr-importer/importer.py`, SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`.
 
-[torr2strm](https://github.com/evgendman/torr2strm) is the related downstream project for turning TorrServer's torrent/file metadata into materialized STRM/NFO trees for media-library clients. That repository is currently private, so the link is not publicly accessible unless its visibility changes. torr-arr-importer transfers a chosen release and its identity metadata; torr2strm is responsible for constructing the library representation.
+**CI:** GitHub Actions [run #183](https://github.com/evgendman/arr2torr/actions/runs/48564296654) passed on Python 3.11, 3.12 and 3.14 after the final documentation audit; each job compiled the importer, ran 77 tests and checked the version.
 
-## Current status
+**Production validation (2026-12-10):**
+- Radarr-1080: `submitted=1 added=344 failed=0`; the Bloodsport Prowlarr link was normalized, resolved to a magnet with the expected hash, and then confirmed with usable FileStats.
+- Radarr-4K, Sonarr-1080 and Sonarr-4K: each completed with `submitted=0 added=0 failed=0`; no additional TorrServer add requests were sent by those three runs.
+- Shared SQLite: `integrity_check=ok`; `imports=3746`; `pending_adds=1148`, all terminal `failed` rows; `terminal_events=2`; no active `pending` rows. The detailed source breakdown is in [ROADMAP.md](ROADMAP.md).
+- All four systemd timers are enabled and have future scheduled executions.
 
-MINI-Ubuntu is running **torr-arr-importer v1.3.5**. The installed `importer.py` file's Git blob SHA (`712d6f4a276602250a25c52c5f5ccf6b0af92667`) matches the corresponding source file on the feature branch byte-for-byte. GitHub Actions [run #139](https://github.com/evgendman/arr2torr/actions/runs/40844001781) passed on Python 3.11 and 3.12 with 56 tests per version, compilation and version check.
+**Git publication:** [PR #8](https://github.com/evgendman/arr2torr/pull/8) contains the cumulative v1.4.0–v1.4.3 change set and remains draft on its intermediate base branch pending repository cleanup. It has not been merged. A direct Git ref lookup found no `v1.4.3` tag; the GitHub Releases listing was not independently queried.
 
-Live logs on 2026-10-29 confirmed 20 fresh/replacement additions reaching `ADDED verification=usable-file-stats`. For Radarr, seven terminally failed release choices reached the native failed-history action and logged `RADARR_BLOCKLIST_BLOCKED`; three grouped critical Apprise notifications were acknowledged with HTTP 200, and five replacements were verified. For Sonarr, five failed release choices logged `SONARR_BLOCKLIST_BLOCKED`; replacement additions for Outer Banks S01, Outer Banks S03 and Dark S03 were verified. No alternative additions for Love, Death & Robots S02/S03 were observed in the reviewed log window, but the native blocklist actions themselves are confirmed. The blocklist implementation/validation milestone is complete for both applications; replacement availability remains dependent on each app's own settings and available releases.
-
-Remaining unrelated checks are to confirm one `FileStats`-verified release through downstream `torr2strm`, reassess 32 historical success rows created under v1.3.3 without resetting SQLite or resurrecting intentionally removed hashes, and recheck that the active Radarr config explicitly states `radarr_blocklist_enabled = true`. GitHub PR #4 remains open; no v1.3.5 tag or GitHub Release has been published yet.
+**Closed follow-ups (2026-12-10; not release gates):** optional CPU/request-count benchmarks and a v1.3.5 executable A/B comparison were not performed, and no performance improvement is claimed; the 32 v1.3.3-era rows remain intentionally preserved as legacy history rather than being mass-reclassified; downstream processing was separately exercised end-to-end on 2026-10-21. The 2026-12-10 production validation itself confirms the arr2torr-to-TorrServer hand-off through usable `FileStats`.

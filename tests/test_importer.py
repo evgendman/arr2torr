@@ -1,9 +1,11 @@
 import json
+import sqlite3
 import sys
 import threading
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +47,106 @@ def ready_record(torrent_hash, title="Example Movie"):
         "stat_string": "Torrent working",
         "file_stats": [{"id": 1, "path": "Example.mkv", "length": 1024}],
     }
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class ProwlarrDownloadUrlTests(unittest.TestCase):
+    def make_proxy_url(self, *, path="/7/download", file_value="A very long release title"):
+        query = urlencode([
+            ("apikey", "test-prowlarr-key"),
+            ("link", "protected-link-value+with/slash=="),
+            ("file", file_value),
+            ("extra", "keep this value"),
+        ])
+        return f"http://localhost:9696{path}?{query}"
+
+    def test_long_release_title_is_replaced_with_t_and_other_query_values_survive(self):
+        original = self.make_proxy_url(file_value="Bloodsport | " + ("audio track " * 120))
+        normalized = importer.normalize_prowlarr_download_url(original)
+
+        self.assertNotEqual(normalized, original)
+        self.assertLess(len(normalized), len(original))
+        self.assertEqual(parse_qs(urlsplit(normalized).query), {
+            "apikey": ["test-prowlarr-key"],
+            "link": ["protected-link-value+with/slash=="],
+            "file": ["t"],
+            "extra": ["keep this value"],
+        })
+        self.assertEqual(urlsplit(normalized).path, "/7/download")
+
+    def test_reverse_proxy_prefix_is_supported(self):
+        original = self.make_proxy_url(path="/prowlarr/7/download")
+        normalized = importer.normalize_prowlarr_download_url(original)
+        self.assertEqual(parse_qs(urlsplit(normalized).query)["file"], ["t"])
+        self.assertEqual(urlsplit(normalized).path, "/prowlarr/7/download")
+
+    def test_add_uses_normalized_prowlarr_url_when_resolve_is_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            self.assertFalse(cfg.resolve_download_url)
+            grab = make_grab()
+            grab.data["downloadUrl"] = self.make_proxy_url(
+                file_value="Bloodsport | " + ("audio track " * 120)
+            )
+            client = importer.HttpClient(timeout=5, user_agent="arr2torr-test")
+            expected = importer.normalize_prowlarr_download_url(grab.download_url)
+
+            with mock.patch.object(
+                client,
+                "request_json",
+                return_value={"hash": HASH1, "stat_string": "Torrent added"},
+            ) as request_mock:
+                importer.add_to_torrserver(cfg, client, grab, {})
+
+            payload = request_mock.call_args.kwargs["payload"]
+            self.assertEqual(payload["link"], expected)
+            self.assertEqual(parse_qs(urlsplit(payload["link"]).query)["file"], ["t"])
+
+    def test_non_prowlarr_download_url_is_unchanged(self):
+        urls = [
+            "https://indexer.example/download?file=Long+release+title",
+            "https://indexer.example/7/download?link=opaque&file=Long+release+title",
+            "magnet:?xt=urn:btih:" + HASH1,
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(importer.normalize_prowlarr_download_url(url), url)
+
+    def test_already_short_file_value_is_left_byte_for_byte_unchanged(self):
+        original = self.make_proxy_url(file_value="t")
+        self.assertEqual(importer.normalize_prowlarr_download_url(original), original)
+
+    def test_missing_prowlarr_query_signature_is_not_rewritten(self):
+        original = "http://localhost:9696/7/download?apikey=key&file=Long+title"
+        self.assertEqual(importer.normalize_prowlarr_download_url(original), original)
+
+    def test_resolve_link_uses_shortened_url_before_http_request(self):
+        original = self.make_proxy_url(file_value="Bloodsport | " + ("voice track " * 100))
+        expected_request_url = importer.normalize_prowlarr_download_url(original)
+        magnet = "magnet:?xt=urn:btih:" + HASH1
+        redirect = importer.HTTPError(
+            expected_request_url, 301, "Moved Permanently",
+            {"Location": magnet}, None,
+        )
+        client = importer.HttpClient(timeout=5, user_agent="arr2torr-test")
+        with mock.patch.object(importer.NO_REDIRECT_OPENER, "open", side_effect=redirect) as open_mock:
+            result = client.resolve_link(original)
+
+        self.assertEqual(result, magnet)
+        request = open_mock.call_args.args[0]
+        self.assertEqual(request.full_url, expected_request_url)
+        self.assertEqual(parse_qs(urlsplit(request.full_url).query)["file"], ["t"])
+
 
 
 def make_config(root):
@@ -107,6 +209,89 @@ class VerificationEvidenceTests(unittest.TestCase):
                 )
 
 class PendingStateTests(unittest.TestCase):
+    def test_three_file_stats_windows_fail_independently_of_add_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            grab = make_grab()
+            db.claim_pending(grab, "radarr-1080", {}, 10)
+            self.assertEqual(db.start_add_attempt(HASH1, 3, 10), 1)
+
+            for expected, expected_state in (
+                (1, "verification_retry_wait"),
+                (2, "verification_retry_wait"),
+                (3, "failed"),
+            ):
+                if expected > 1:
+                    db.conn.execute(
+                        "UPDATE pending_adds SET next_retry_at = ? WHERE hash = ?",
+                        (importer.iso_now(), HASH1),
+                    )
+                    db.conn.commit()
+                    self.assertTrue(db.begin_verification_window(HASH1))
+                state, count = db.complete_verification_timeout(HASH1, 1)
+                self.assertEqual((state, count), (expected_state, expected))
+
+            row = db.pending_rows()[0]
+            self.assertEqual(row["attempt_count"], 1)
+            self.assertEqual(row["verification_attempt_count"], 3)
+            self.assertEqual(row["terminal_reason"], "verification_attempts_exhausted")
+            self.assertIsNone(row["verification_started_at"])
+            db.close()
+
+    def test_v141_database_migrates_in_place_without_resetting_pending_or_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "state.db")
+            db = importer.StateDB(db_path)
+            pending_grab = make_grab(HASH1, 21, "Pending Legacy Movie")
+            imported_grab = make_grab(HASH2, 22, "Imported Legacy Movie")
+            db.claim_pending(pending_grab, "radarr-1080", {"tmdbId": 321}, 120)
+            db.start_add_attempt(HASH1, 3, 120)
+            db.add(imported_grab, "sonarr-1080", {"tmdbId": 654})
+            db.close()
+
+            # Downgrade only the three v1.4.2 columns to emulate a v1.4.1 database.
+            legacy = sqlite3.connect(db_path)
+            for column in (
+                "verification_attempt_count",
+                "verification_started_at",
+                "terminal_reason",
+            ):
+                legacy.execute(f"ALTER TABLE pending_adds DROP COLUMN {column}")
+            legacy.commit()
+            legacy.close()
+
+            migrated = importer.StateDB(db_path)
+            columns = {
+                row["name"]
+                for row in migrated.conn.execute("PRAGMA table_info(pending_adds)").fetchall()
+            }
+            self.assertTrue({
+                "verification_attempt_count", "verification_started_at", "terminal_reason",
+            }.issubset(columns))
+            row = migrated.pending_rows("radarr-1080")[0]
+            self.assertEqual(row["hash"], HASH1)
+            self.assertEqual(row["attempt_count"], 1)
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertIsNone(row["verification_started_at"])
+            self.assertIsNone(row["terminal_reason"])
+            self.assertEqual(migrated.all_hashes(), {HASH2})
+            migrated.close()
+
+    def test_interrupted_verification_recovery_does_not_consume_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            grab = make_grab()
+            db.claim_pending(grab, "radarr-1080", {}, 10)
+            db.begin_verification_window(HASH1)
+            self.assertEqual(db.recover_interrupted_verifications("radarr-1080"), 1)
+            row = db.pending_rows()[0]
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertIsNone(row["verification_started_at"])
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["last_status"], "verification-interrupted-recovered")
+            db.close()
+
     def test_pending_hash_is_not_imported_until_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = importer.StateDB(str(Path(tmp) / "state.db"))
@@ -183,414 +368,699 @@ class PendingStateTests(unittest.TestCase):
 
 
 class BatchVerificationTests(unittest.TestCase):
-    def test_batch_polling_confirms_fast_and_slow_hashes(self):
+    def get_404(self, _cfg, _ts, torrent_hash):
+        raise importer.HttpStatusError(
+            404, "POST", "http://127.0.0.1:8092/torrents", f"not found: {torrent_hash}",
+        )
+
+    def test_immediate_add_file_stats_confirms_without_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver") as list_mock,
+                mock.patch.object(
+                    importer, "fetch_torrserver_item", side_effect=self.get_404,
+                ) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
+                mock.patch.object(
+                    importer, "add_to_torrserver", return_value=ready_record(HASH1),
+                ) as add_mock,
+                mock.patch.object(importer.time, "sleep") as sleep_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            get_mock.assert_called_once_with(mock.ANY, mock.ANY, HASH1)
+            add_mock.assert_called_once()
+            list_mock.assert_not_called()
+            sleep_mock.assert_not_called()
+            db = importer.StateDB(cfg.state_db)
+            self.assertEqual(db.all_hashes(), {HASH1})
+            self.assertEqual(db.pending_rows(), [])
+            db.close()
+
+
+    def test_add_acknowledgement_is_polled_in_run_until_file_stats_appear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            calls = 0
+
+            def get_item(_cfg, _ts, torrent_hash):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise self.get_404(_cfg, _ts, torrent_hash)
+                if calls == 2:
+                    return {"hash": HASH1, "stat": 1, "stat_string": "Torrent getting info"}
+                return ready_record(HASH1)
+
+            clock = FakeClock()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver") as list_mock,
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    return_value={"hash": HASH1, "stat_string": "Torrent added"},
+                ) as add_mock,
+                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
+                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep) as sleep_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 3)
+            add_mock.assert_called_once()
+            list_mock.assert_not_called()
+            self.assertEqual(sleep_mock.call_count, 2)
+            db = importer.StateDB(cfg.state_db)
+            self.assertEqual(db.all_hashes(), {HASH1})
+            self.assertEqual(db.pending_rows(), [])
+            db.close()
+    def test_next_timer_run_confirms_pending_hash_by_get(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            self.assertTrue(db.claim_pending(grab, cfg.name, {"imdbId": "tt123"}, 10))
+            self.assertEqual(db.start_add_attempt(HASH1, 3, 10), 1)
+            db.observe_pending(HASH1, "add-accepted: Torrent added")
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver") as list_mock,
+                mock.patch.object(
+                    importer, "fetch_torrserver_item", return_value=ready_record(HASH1),
+                ) as get_mock,
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            get_mock.assert_called_once_with(mock.ANY, mock.ANY, HASH1)
+            add_mock.assert_not_called()
+            list_mock.assert_not_called()
+            db = importer.StateDB(cfg.state_db)
+            self.assertEqual(db.all_hashes(), {HASH1})
+            self.assertEqual(db.pending_rows(), [])
+            db.close()
+
+
+    def test_present_incomplete_or_db_only_object_is_polled_until_its_own_timeout(self):
+        for status in ("Torrent working", "Torrent in db"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                cfg = make_config(Path(tmp))
+                grab = make_grab()
+                existing = {"hash": HASH1, "stat": 5, "stat_string": status}
+                clock = FakeClock()
+                with (
+                    mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                    mock.patch.object(importer, "fetch_torrserver") as list_mock,
+                    mock.patch.object(importer, "fetch_torrserver_item", return_value=existing) as get_mock,
+                    mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                    mock.patch.object(importer, "add_to_torrserver") as add_mock,
+                    mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
+                    mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
+                ):
+                    rc = importer.run(cfg)
+
+                self.assertEqual(rc, 0)
+                self.assertGreater(get_mock.call_count, 1)
+                add_mock.assert_not_called()
+                list_mock.assert_not_called()
+                db = importer.StateDB(cfg.state_db)
+                self.assertNotIn(HASH1, db.all_hashes())
+                row = db.pending_rows()[0]
+                self.assertEqual(row["status"], "verification_retry_wait")
+                self.assertEqual(row["attempt_count"], 0)
+                self.assertEqual(row["verification_attempt_count"], 1)
+                self.assertIsNotNone(row["next_retry_at"])
+                self.assertEqual(row["tmdb_id"], "123")
+                self.assertEqual(row["last_status"], "verification-timeout-deferred")
+                db.close()
+
+    def test_existing_ready_hash_is_recorded_and_not_queried_on_idle_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(
+                    importer, "fetch_torrserver_item", return_value=ready_record(HASH1),
+                ) as get_mock,
+                mock.patch.object(importer, "fetch_torrserver") as list_mock,
+                mock.patch.object(importer, "fetch_media") as media_mock,
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+                get_mock.assert_called_once()
+                db = importer.StateDB(cfg.state_db)
+                self.assertIn(HASH1, db.all_hashes())
+                db.close()
+
+                get_mock.reset_mock()
+                self.assertEqual(importer.run(cfg), 0)
+                get_mock.assert_not_called()
+                list_mock.assert_not_called()
+                media_mock.assert_not_called()
+                add_mock.assert_not_called()
+
+    def test_no_work_means_no_torrserver_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            db.add(grab, cfg.name, {})
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver") as list_mock,
+                mock.patch.object(importer, "fetch_torrserver_item") as get_mock,
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            list_mock.assert_not_called()
+            get_mock.assert_not_called()
+            add_mock.assert_not_called()
+
+    def test_cross_instance_pending_claim_blocks_duplicate_get_and_add(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            self.assertTrue(db.claim_pending(grab, "sonarr-1080", {}, 10))
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item") as get_mock,
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            get_mock.assert_not_called()
+            add_mock.assert_not_called()
+
+    def test_first_404_after_accepted_add_is_not_immediately_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            db.claim_pending(grab, cfg.name, {}, 10)
+            db.start_add_attempt(HASH1, 3, 10)
+            db.observe_pending(HASH1, "add-accepted: Torrent added")
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            add_mock.assert_not_called()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows()[0]
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["missing_observations"], 1)
+            self.assertEqual(row["attempt_count"], 1)
+            db.close()
+
+    def test_second_404_moves_attempt_to_bounded_retry_without_same_run_add(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            db.claim_pending(grab, cfg.name, {}, 10)
+            db.start_add_attempt(HASH1, 3, 10)
+            db.record_missing_observation(HASH1, "first 404")
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            add_mock.assert_not_called()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows()[0]
+            self.assertEqual(row["status"], "retry_wait")
+            self.assertEqual(row["attempt_count"], 1)
+            db.close()
+
+
+
+    def test_due_retry_checks_exact_hash_then_increments_only_real_add_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            db.claim_pending(grab, cfg.name, {"imdbId": "tt123"}, 10)
+            db.start_add_attempt(HASH1, 3, 10)
+            db.conn.execute(
+                "UPDATE pending_adds SET status='retry_wait', next_retry_at=?, missing_observations=2 WHERE hash=?",
+                (
+                    (importer.datetime.now(importer.timezone.utc) - importer.timedelta(seconds=2)).isoformat(),
+                    HASH1,
+                ),
+            )
+            db.conn.commit()
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    return_value={"hash": HASH1, "stat_string": "Torrent added"},
+                ) as add_mock,
+                mock.patch.object(importer.time, "sleep"),
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 2)  # pre-add check + in-run reconciliation
+            add_mock.assert_called_once()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows()[0]
+            self.assertEqual(row["attempt_count"], 2)
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["missing_observations"], 0)
+            db.close()
+    def test_new_candidate_is_claimed_before_first_get_and_queued_after_add(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            calls = 0
+
+            def inspect_claim_before_get(_cfg, _ts, torrent_hash):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    db = importer.StateDB(cfg.state_db)
+                    try:
+                        rows = db.pending_rows(cfg.name)
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual(rows[0]["hash"], torrent_hash)
+                        self.assertEqual(rows[0]["status"], "pending")
+                        self.assertEqual(rows[0]["attempt_count"], 0)
+                    finally:
+                        db.close()
+                raise self.get_404(_cfg, _ts, torrent_hash)
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(
+                    importer, "fetch_torrserver_item", side_effect=inspect_claim_before_get,
+                ) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    return_value={"hash": HASH1, "stat_string": "Torrent added"},
+                ) as add_mock,
+                mock.patch.object(importer.time, "sleep") as sleep_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 2)
+            add_mock.assert_called_once()
+            sleep_mock.assert_called_once()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows()[0]
+            self.assertEqual(row["attempt_count"], 1)
+            # The post-add 404 inside this same run is not a distinct-run
+            # missing observation; the next timer run must establish that.
+            self.assertEqual(row["missing_observations"], 0)
+            db.close()
+    def test_transient_get_error_releases_slot_without_spending_verification_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(
+                    importer, "fetch_torrserver_item",
+                    side_effect=importer.NetworkError("temporary connection failure"),
+                ) as get_mock,
+                mock.patch.object(importer, "fetch_media") as media_mock,
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 1)
+            media_mock.assert_not_called()
+            add_mock.assert_not_called()
+            db = importer.StateDB(cfg.state_db)
+            self.assertNotIn(HASH1, db.all_hashes())
+            row = db.pending_rows()[0]
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["attempt_count"], 0)
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertEqual(row["last_status"], "action-get-service-error")
+            db.close()
+
+    def test_add_http_400_is_terminal_release_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    side_effect=importer.HttpStatusError(
+                        400, "POST", "http://127.0.0.1:8092/torrents", "error parse link",
+                    ),
+                ),
+                mock.patch.object(importer, "process_radarr_blocklist") as blocklist_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 1)
+
+            blocklist_mock.assert_called_once()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows(cfg.name)[0]
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["attempt_count"], 1)
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertEqual(row["terminal_reason"], "permanent_release_rejection")
+            db.close()
+
+    def test_add_auth_error_is_operational_not_a_release_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    side_effect=importer.HttpStatusError(
+                        401, "POST", "http://127.0.0.1:8092/torrents", "Unauthorized",
+                    ),
+                ),
+                mock.patch.object(importer, "process_radarr_blocklist") as blocklist_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+
+            blocklist_mock.assert_called_once()
+            db = importer.StateDB(cfg.state_db)
+            row = db.pending_rows(cfg.name)[0]
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(row["attempt_count"], 0)
+            self.assertEqual(row["verification_attempt_count"], 0)
+            self.assertIsNone(row["terminal_reason"])
+            self.assertEqual(row["last_status"], "add-service-error")
+            db.close()
+
+    def test_rebuild_can_readd_known_hash_but_normal_mode_never_queries_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            db.add(grab, cfg.name, {})
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item") as get_normal,
+                mock.patch.object(importer, "add_to_torrserver") as add_normal,
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+                get_normal.assert_not_called()
+                add_normal.assert_not_called()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    return_value={"hash": HASH1, "stat_string": "Torrent added"},
+                ) as add_rebuild,
+            ):
+                self.assertEqual(importer.run(cfg, rebuild=True), 0)
+                add_rebuild.assert_called_once()
+
+    def test_add_request_has_no_automatic_http_retries(self):
+        cfg = make_config(Path("."))
+        grab = make_grab()
+        ts = mock.Mock()
+        ts.request_json.return_value = {"hash": HASH1, "stat_string": "Torrent added"}
+        importer.add_to_torrserver(
+            cfg, ts, grab, {}, resolved_link=grab.download_url,
+        )
+        self.assertEqual(ts.request_json.call_args.kwargs["retry_count"], 0)
+
+
+
+    def test_shared_carousel_removes_each_hash_immediately_after_file_stats(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
             grabs = [
                 make_grab(HASH1, 1, "Fast Movie"),
                 make_grab(HASH2, 2, "Slow Movie"),
             ]
-            not_ready = {
-                "hash": HASH2,
-                "title": "Slow Movie",
-                "stat": 1,
-                "stat_string": "Torrent getting info",
-            }
-            list_results = [
-                [],
-                [ready_record(HASH1, "Fast Movie"), not_ready],
-                [ready_record(HASH1, "Fast Movie"), ready_record(HASH2, "Slow Movie")],
-            ]
+            calls = {HASH1: 0, HASH2: 0}
 
+            def get_item(_cfg, _ts, torrent_hash):
+                calls[torrent_hash] += 1
+                count = calls[torrent_hash]
+                if count == 1:
+                    raise self.get_404(_cfg, _ts, torrent_hash)
+                if torrent_hash == HASH1 and count >= 3:
+                    return ready_record(HASH1, "Fast Movie")
+                if torrent_hash == HASH2 and count >= 4:
+                    return ready_record(HASH2, "Slow Movie")
+                return {
+                    "hash": torrent_hash, "stat": 1,
+                    "stat_string": "Torrent getting info",
+                }
+
+            clock = FakeClock()
             with (
                 mock.patch.object(importer, "fetch_history", return_value=grabs),
-                mock.patch.object(importer, "fetch_torrserver", side_effect=list_results) as list_mock,
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
                 mock.patch.object(
-                    importer,
-                    "add_to_torrserver",
+                    importer, "add_to_torrserver",
                     side_effect=lambda _cfg, _ts, grab, _media, resolved_link=None: {
-                        "hash": grab.hash,
-                        "stat_string": "Torrent added",
+                        "hash": grab.hash, "stat_string": "Torrent added",
                     },
                 ) as add_mock,
+                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
+                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep) as sleep_mock,
             ):
                 rc = importer.run(cfg)
 
             self.assertEqual(rc, 0)
             self.assertEqual(add_mock.call_count, 2)
-            self.assertEqual(list_mock.call_count, 3)
+            self.assertEqual(calls[HASH1], 3)  # no more reads after its success
+            self.assertEqual(calls[HASH2], 4)
+            self.assertEqual(get_mock.call_count, 7)
+            self.assertEqual(sleep_mock.call_count, 3)
             db = importer.StateDB(cfg.state_db)
             self.assertEqual(db.all_hashes(), {HASH1, HASH2})
             self.assertEqual(db.pending_rows(), [])
             db.close()
 
-    def test_present_live_hash_without_file_stats_is_reobserved_not_readded(self):
+
+    def test_torrserver_circuit_breaker_stops_repeated_service_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
-            grab = make_grab()
-            live_incomplete = {
-                "hash": HASH1, "stat": 1, "stat_string": "Torrent getting info",
-            }
+            hashes = [f"{i:040x}" for i in range(1, 8)]
+            grabs = [make_grab(h, i, f"Movie {i}") for i, h in enumerate(hashes, 1)]
             with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(
-                    importer, "fetch_torrserver",
-                    side_effect=[[live_incomplete], [ready_record(HASH1)]],
-                ),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
-                mock.patch.object(importer, "fetch_torrserver_item", return_value=live_incomplete),
-                mock.patch.object(importer, "add_to_torrserver") as add_mock,
-            ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 0)
-            add_mock.assert_not_called()
-            db = importer.StateDB(cfg.state_db)
-            self.assertEqual(db.all_hashes(), {HASH1})
-            self.assertEqual(db.pending_rows(), [])
-            db.close()
-
-    def test_db_only_hash_activates_metadata_once_then_waits_for_file_stats(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            grab = make_grab()
-            db_only = {
-                "hash": HASH1, "stat": 5, "stat_string": "Torrent in db",
-            }
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(
-                    importer, "fetch_torrserver",
-                    side_effect=[[db_only], [ready_record(HASH1)]],
-                ),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
-                mock.patch.object(
-                    importer, "add_to_torrserver",
-                    return_value={"hash": HASH1, "stat_string": "Torrent added"},
-                ) as add_mock,
-                mock.patch.object(importer, "fetch_torrserver_item") as get_mock,
-            ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 0)
-            add_mock.assert_called_once()
-            get_mock.assert_not_called()
-            db = importer.StateDB(cfg.state_db)
-            self.assertEqual(db.all_hashes(), {HASH1})
-            self.assertEqual(db.pending_rows(), [])
-            db.close()
-
-    def test_expired_pending_db_only_does_not_send_metadata_activation(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            grab = make_grab()
-            db = importer.StateDB(cfg.state_db)
-            db.begin_pending(grab, cfg.name, {"imdbId": "tt123"}, cfg.verification_timeout_sec)
-            db.conn.execute(
-                "UPDATE pending_adds SET deadline_at=? WHERE hash=?",
-                (
-                    (importer.datetime.now(importer.timezone.utc) - importer.timedelta(seconds=1)).isoformat(),
-                    HASH1,
-                ),
-            )
-            db.conn.commit()
-            db.close()
-
-            db_only = {"hash": HASH1, "stat": 5, "stat_string": "Torrent in db"}
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(importer, "fetch_torrserver", return_value=[db_only]),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
-                mock.patch.object(importer, "add_to_torrserver") as add_mock,
-                mock.patch.object(importer, "pending_deadline", wraps=importer.pending_deadline),
-            ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 1)
-            add_mock.assert_not_called()
-            db = importer.StateDB(cfg.state_db)
-            self.assertEqual(db.pending_rows()[0]["status"], "retry_wait")
-            self.assertNotIn(HASH1, db.all_hashes())
-            db.close()
-
-    def test_due_retry_with_present_live_hash_does_not_send_duplicate_add(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            grab = make_grab()
-            db = importer.StateDB(cfg.state_db)
-            db.begin_pending(grab, cfg.name, {"imdbId": "tt123"}, cfg.verification_timeout_sec)
-            db.conn.execute(
-                "UPDATE pending_adds SET status='retry_wait', attempt_count=1, next_retry_at=? WHERE hash=?",
-                (
-                    (importer.datetime.now(importer.timezone.utc) - importer.timedelta(seconds=1)).isoformat(),
-                    HASH1,
-                ),
-            )
-            db.conn.commit()
-            db.close()
-
-            live_incomplete = {
-                "hash": HASH1, "stat": 2, "stat_string": "Torrent working",
-            }
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(
-                    importer, "fetch_torrserver",
-                    side_effect=[[live_incomplete], [ready_record(HASH1)]],
-                ),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
-                mock.patch.object(importer, "fetch_torrserver_item", return_value=live_incomplete),
-                mock.patch.object(importer, "add_to_torrserver") as add_mock,
-            ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 0)
-            add_mock.assert_not_called()
-            db = importer.StateDB(cfg.state_db)
-            self.assertEqual(db.all_hashes(), {HASH1})
-            self.assertEqual(db.pending_rows(), [])
-            db.close()
-
-    def test_due_retry_with_absent_hash_submits_another_add(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            grab = make_grab()
-            db = importer.StateDB(cfg.state_db)
-            db.begin_pending(grab, cfg.name, {"imdbId": "tt123"}, cfg.verification_timeout_sec)
-            db.conn.execute(
-                "UPDATE pending_adds SET status='retry_wait', attempt_count=1, next_retry_at=? WHERE hash=?",
-                (
-                    (importer.datetime.now(importer.timezone.utc) - importer.timedelta(seconds=1)).isoformat(),
-                    HASH1,
-                ),
-            )
-            db.conn.commit()
-            db.close()
-
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(
-                    importer, "fetch_torrserver",
-                    side_effect=[[], [ready_record(HASH1)]],
-                ),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
-                mock.patch.object(
-                    importer, "add_to_torrserver",
-                    return_value={"hash": HASH1, "stat_string": "Torrent added"},
-                ) as add_mock,
-            ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 0)
-            add_mock.assert_called_once()
-            db = importer.StateDB(cfg.state_db)
-            self.assertEqual(db.all_hashes(), {HASH1})
-            self.assertEqual(db.pending_rows(), [])
-            db.close()
-
-    def test_action_get_404_does_not_count_as_success_or_resend_add(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            cfg = importer.replace(
-                cfg, verification_timeout_sec=10, verification_poll_interval_sec=0.2,
-            )
-            grab = make_grab()
-            live_incomplete = {
-                "hash": HASH1, "stat": 1, "stat_string": "Torrent getting info",
-            }
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(
-                    importer, "fetch_torrserver",
-                    side_effect=[[live_incomplete], []],
-                ),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
+                mock.patch.object(importer, "fetch_history", return_value=grabs),
                 mock.patch.object(
                     importer, "fetch_torrserver_item",
-                    side_effect=importer.HttpStatusError(
-                        404, "POST", "http://127.0.0.1:8092/torrents", "not found",
-                    ),
-                ),
-                mock.patch.object(
-                    importer, "pending_deadline",
-                    return_value=importer.datetime.now(importer.timezone.utc) - importer.timedelta(seconds=1),
-                ),
-                mock.patch.object(importer, "add_to_torrserver") as add_mock,
-            ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 1)
-            add_mock.assert_not_called()
-            db = importer.StateDB(cfg.state_db)
-            self.assertNotIn(HASH1, db.all_hashes())
-            self.assertEqual(db.pending_rows()[0]["status"], "retry_wait")
-            db.close()
-
-    def test_restart_reconciles_pending_hash_without_resending_add(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            grab = make_grab()
-            db = importer.StateDB(cfg.state_db)
-            db.begin_pending(grab, cfg.name, {"imdbId": "tt123"}, 120)
-            db.close()
-
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(importer, "fetch_torrserver", return_value=[{"hash": HASH1, "stat": 0, "stat_string": "Torrent added"}]),
-                mock.patch.object(importer, "fetch_torrserver_item", return_value=ready_record(HASH1)),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
-                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+                    side_effect=importer.NetworkError("TorrServer unavailable"),
+                ) as get_mock,
             ):
                 rc = importer.run(cfg)
 
             self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 3)
+            db = importer.StateDB(cfg.state_db)
+            rows = db.pending_rows(cfg.name)
+            self.assertEqual(len(rows), 3)
+            self.assertTrue(all(row["status"] == "pending" for row in rows))
+            self.assertTrue(all(row["attempt_count"] == 0 for row in rows))
+            self.assertTrue(all(row["verification_attempt_count"] == 0 for row in rows))
+            self.assertTrue(all(row["last_status"] == "action-get-service-error" for row in rows))
+            db.close()
+
+    def test_verification_retry_wait_absence_requires_two_run_observations_before_add(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            db = importer.StateDB(cfg.state_db)
+            db.claim_pending(grab, cfg.name, {}, 10)
+            with db.conn:
+                db.conn.execute(
+                    """
+                    UPDATE pending_adds
+                    SET status='verification_retry_wait',
+                        verification_attempt_count=1,
+                        next_retry_at=?
+                    WHERE hash=?
+                    """,
+                    (importer.iso_now(), HASH1),
+                )
+            db.close()
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=self.get_404),
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 0)
             add_mock.assert_not_called()
             db = importer.StateDB(cfg.state_db)
-            self.assertIn(HASH1, db.all_hashes())
+            row = db.pending_rows(cfg.name)[0]
+            self.assertEqual(row["status"], "verification_retry_wait")
+            self.assertEqual(row["verification_attempt_count"], 1)
+            self.assertEqual(row["missing_observations"], 1)
+            db.close()
+
+    def test_sliding_window_never_has_more_than_five_active_verifications(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            hashes = [f"{i:040x}" for i in range(1, 8)]
+            grabs = [make_grab(h, i, f"Movie {i}") for i, h in enumerate(hashes, 1)]
+            calls = {h: 0 for h in hashes}
+            clock = FakeClock()
+            max_active = []
+
+            original_begin = importer.StateDB.begin_verification_window
+            def tracked_begin(db, torrent_hash):
+                result = original_begin(db, torrent_hash)
+                active = db.conn.execute(
+                    "SELECT COUNT(*) FROM pending_adds "
+                    "WHERE status='pending' AND verification_started_at IS NOT NULL"
+                ).fetchone()[0]
+                max_active.append(active)
+                return result
+
+            def get_item(_cfg, _ts, torrent_hash):
+                calls[torrent_hash] += 1
+                if calls[torrent_hash] == 1:
+                    return {
+                        "hash": torrent_hash, "stat": 1,
+                        "stat_string": "Torrent in db",
+                    }
+                return ready_record(torrent_hash)
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=grabs),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(importer.StateDB, "begin_verification_window", tracked_begin),
+                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
+                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
+            ):
+                rc = importer.run(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(get_mock.call_count, 14)
+            self.assertEqual(max(max_active), 5)
+            self.assertTrue(all(value == 2 for value in calls.values()))
+            db = importer.StateDB(cfg.state_db)
+            self.assertEqual(set(db.all_hashes()), set(hashes))
             self.assertEqual(db.pending_rows(), [])
             db.close()
 
-
-    def test_terminal_failure_is_not_confirmed_if_hash_lacks_file_stats(self):
+    def test_queue_deadlines_are_individual_and_do_not_extend_each_other(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
-            grab = make_grab(HASH1, 454, "Viking Quest")
-            db = importer.StateDB(cfg.state_db)
-            db.begin_pending(grab, cfg.name, {"title": "Viking Quest"}, 120)
-            db.conn.execute(
-                """UPDATE pending_adds SET status='failed', attempt_count=3,
-                   radarr_blocklist_status='legacy_skipped' WHERE hash=?""",
-                (HASH1,),
-            )
-            db.conn.commit()
-            db.close()
+            grabs = [
+                make_grab(HASH1, 1, "First Movie"),
+                make_grab(HASH2, 2, "Second Movie"),
+            ]
+            clock = FakeClock()
+            initial_calls = {HASH1: 0, HASH2: 0}
 
-            listed_but_not_ready = {"hash": HASH1, "stat": 0, "stat_string": "Torrent added"}
+            def get_item(_cfg, _ts, torrent_hash):
+                # The second candidate enters the queue four seconds later.
+                initial_calls[torrent_hash] += 1
+                if initial_calls[torrent_hash] == 1:
+                    if torrent_hash == HASH2:
+                        clock.sleep(4.0)
+                    return {
+                        "hash": torrent_hash, "stat": 1,
+                        "stat_string": "Torrent getting info",
+                    }
+                if torrent_hash == HASH2 and clock.now >= 10.0:
+                    return ready_record(HASH2, "Second Movie")
+                return {
+                    "hash": torrent_hash, "stat": 1,
+                    "stat_string": "Torrent getting info",
+                }
+
             with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(importer, "fetch_torrserver", return_value=[listed_but_not_ready]),
-                mock.patch.object(importer, "fetch_media") as media_mock,
+                mock.patch.object(importer, "fetch_history", return_value=grabs),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
                 mock.patch.object(importer, "add_to_torrserver") as add_mock,
+                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
+                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
             ):
                 rc = importer.run(cfg)
 
             self.assertEqual(rc, 0)
-            media_mock.assert_not_called()
             add_mock.assert_not_called()
+            # First entered at t=0 and times out at t=10. The second entered
+            # at t=4, remains eligible until t=14 and succeeds after t=10.
+            self.assertEqual(clock.now, 10.0)
             db = importer.StateDB(cfg.state_db)
-            self.assertNotIn(HASH1, db.all_hashes())
-            self.assertEqual(len(db.pending_rows(cfg.name)), 1)
-            self.assertEqual(db.pending_rows(cfg.name)[0]["status"], "failed")
+            rows = {row["hash"]: row for row in db.pending_rows()}
+            self.assertEqual(rows[HASH1]["last_status"], "verification-timeout-deferred")
+            self.assertIn(HASH2, db.all_hashes())
+            self.assertNotIn(HASH2, rows)
             db.close()
 
-    def test_stale_pending_row_is_deleted_when_hash_is_already_in_import_history(self):
+    def test_present_file_stats_reset_consecutive_missing_observations(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
             grab = make_grab()
             db = importer.StateDB(cfg.state_db)
-            db.begin_pending(grab, cfg.name, {"imdbId": "tt123"}, 120)
-            # Simulate a legacy/inconsistent state where a verified import and an
-            # unresolved pending row coexist for the same hash.
-            db.add(grab, cfg.name, {"imdbId": "tt123"})
-            self.assertEqual(len(db.pending_rows(cfg.name)), 1)
+            db.claim_pending(grab, cfg.name, {}, 10)
+            db.start_add_attempt(HASH1, 3, 10)
+            db.record_missing_observation(HASH1, "previous 404")
             db.close()
 
+            incomplete = {"hash": HASH1, "stat": 1, "stat_string": "Torrent getting info"}
+            clock = FakeClock()
             with (
                 mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(importer, "fetch_torrserver", return_value=[]),
-                mock.patch.object(importer, "fetch_media") as media_mock,
+                mock.patch.object(importer, "fetch_torrserver_item", return_value=incomplete) as get_mock,
                 mock.patch.object(importer, "add_to_torrserver") as add_mock,
+                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
+                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
             ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 0)
-            media_mock.assert_not_called()
+                self.assertEqual(importer.run(cfg), 0)
+            self.assertGreater(get_mock.call_count, 1)
             add_mock.assert_not_called()
             db = importer.StateDB(cfg.state_db)
-            self.assertIn(HASH1, db.all_hashes())
-            self.assertEqual(db.pending_rows(cfg.name), [])
+            self.assertEqual(db.pending_rows()[0]["missing_observations"], 0)
             db.close()
-
-    def test_newer_radarr_grab_rearms_old_terminal_failure_for_same_hash(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            old_grab = make_grab(HASH1, 454, "Old Viking Quest Grab")
-            new_grab = make_grab(HASH1, 475, "Viking Quest New Grab")
-            db = importer.StateDB(cfg.state_db)
-            db.begin_pending(old_grab, cfg.name, {"title": "Viking Quest"}, 120)
-            db.conn.execute(
-                """UPDATE pending_adds SET status='failed', attempt_count=3,
-                   radarr_blocklist_status='legacy_skipped',
-                   last_error='old terminal failure' WHERE hash=?""",
-                (HASH1,),
-            )
-            db.conn.commit()
-            db.close()
-
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[new_grab]),
-                mock.patch.object(importer, "fetch_torrserver", return_value=[]),
-                mock.patch.object(
-                    importer, "fetch_media",
-                    return_value={"title": "Viking Quest", "titleSlug": "viking-quest-2014", "tmdbId": 1234},
-                ),
-                mock.patch.object(
-                    importer, "add_to_torrserver",
-                    side_effect=importer.HttpStatusError(
-                        400, "POST", "http://127.0.0.1:8092/torrents", "simulated permanent response",
-                    ),
-                ) as add_mock,
-            ):
-                rc = importer.run(cfg)
-
-            # The simulated permanent API error ends this unit test quickly, after
-            # asserting the fresh Grab was submitted exactly once.
-            self.assertEqual(rc, 1)
-            add_mock.assert_called_once()
-            self.assertEqual(add_mock.call_args.args[2].history_id, 475)
-            db = importer.StateDB(cfg.state_db)
-            row = db.pending_rows(cfg.name)[0]
-            self.assertEqual(row["arr_history_id"], 475)
-            self.assertEqual(row["title"], "Viking Quest New Grab")
-            self.assertEqual(row["attempt_count"], 1)
-            self.assertEqual(row["status"], "failed")
-            self.assertNotEqual(row["radarr_blocklist_status"], "legacy_skipped")
-            db.close()
-
-    def test_acknowledged_or_uncertain_add_timeout_never_becomes_import_success(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = make_config(Path(tmp))
-            grab = make_grab()
-
-            with (
-                mock.patch.object(importer, "fetch_history", return_value=[grab]),
-                mock.patch.object(importer, "fetch_torrserver", side_effect=[[], []]),
-                mock.patch.object(importer, "fetch_media", return_value={"imdbId": "tt123"}),
-                mock.patch.object(
-                    importer, "add_to_torrserver",
-                    side_effect=importer.ImporterError("simulated uncertain add response"),
-                ),
-                mock.patch.object(
-                    importer, "pending_deadline",
-                    return_value=importer.datetime.now(importer.timezone.utc) - importer.timedelta(seconds=1),
-                ),
-            ):
-                rc = importer.run(cfg)
-
-            self.assertEqual(rc, 1)
-            db = importer.StateDB(cfg.state_db)
-            self.assertNotIn(HASH1, db.all_hashes())
-            pending = db.pending_rows()
-            self.assertEqual(len(pending), 1)
-            self.assertEqual(pending[0]["status"], "retry_wait")
-            self.assertIn("simulated uncertain add response", pending[0]["last_error"])
-            db.close()
-
-
-
-
-class StateMigrationTests(unittest.TestCase):
     def test_concurrent_initializers_serialize_schema_migrations(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "state.db"
@@ -658,6 +1128,7 @@ class StateMigrationTests(unittest.TestCase):
             self.assertIn("seerr_watchlist_status", initialized_columns[0])
             self.assertIn("seerr_watchlist_warning_notified_at", initialized_columns[0])
             self.assertIn("metadata_activation_attempt", initialized_columns[0])
+            self.assertIn("missing_observations", initialized_columns[0])
             self.assertEqual(initialized_columns[0], initialized_columns[1])
 
     def test_v11_database_migrates_in_place_and_baselines_old_failed_rows(self):
@@ -723,6 +1194,9 @@ class StateMigrationTests(unittest.TestCase):
                 item["name"] for item in db.conn.execute("PRAGMA table_info(pending_adds)")
             })
             self.assertIn("metadata_activation_attempt", {
+                item["name"] for item in db.conn.execute("PRAGMA table_info(pending_adds)")
+            })
+            self.assertIn("missing_observations", {
                 item["name"] for item in db.conn.execute("PRAGMA table_info(pending_adds)")
             })
             self.assertEqual(db.unnotified_terminal_failures("radarr-1080"), [])
@@ -1141,6 +1615,37 @@ state_db = "{Path(tmp) / 'state.db'}"
                 row = db.pending_rows(cfg.name)[0]
                 self.assertEqual(row["radarr_blocklist_status"], "blocked")
                 self.assertEqual(row["radarr_blocklist_verify_misses"], 0)
+            finally:
+                db.close()
+
+    def test_verification_terminal_failure_is_blocklisted_without_three_adds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            db = importer.StateDB(cfg.state_db)
+            grab = make_grab(HASH1, 73, "Verification.Failed.Release")
+            db.claim_pending(grab, cfg.name, {"title": "Verification Test"}, 10)
+            db.start_add_attempt(HASH1, cfg.max_add_attempts, 10)
+            with db.conn:
+                db.conn.execute(
+                    """
+                    UPDATE pending_adds
+                    SET status='failed', verification_attempt_count=3,
+                        terminal_reason='verification_attempts_exhausted',
+                        last_error='FileStats unavailable'
+                    WHERE hash=?
+                    """,
+                    (HASH1,),
+                )
+            arr, calls = self.fake_arr([None])
+            try:
+                importer.process_radarr_blocklist(cfg, arr, db)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["method"], "POST")
+                self.assertTrue(calls[0]["url"].endswith("/api/v3/history/failed/73"))
+                row = db.pending_rows(cfg.name)[0]
+                self.assertEqual(row["attempt_count"], 1)
+                self.assertEqual(row["verification_attempt_count"], 3)
+                self.assertEqual(row["radarr_blocklist_status"], "blocked")
             finally:
                 db.close()
 
