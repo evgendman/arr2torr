@@ -898,8 +898,7 @@ class StateDB:
                 (deadline, iso_now(), observed_status[:200], torrent_hash),
             )
 
-
-[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]    def fail_pending(
+    def fail_pending(
         self,
         torrent_hash: str,
         reason: str,
@@ -1799,8 +1798,7 @@ def process_radarr_blocklist(cfg: Config, arr: HttpClient, db: StateDB) -> None:
             logging.warning(
                 "RADARR_BLOCKLIST_VERIFY_PENDING source=%s media_id=%s history_id=%s title=%r release=%r error=%s",
                 cfg.name, media_id, history_id, media_title, safe_release_title, safe_error,
-
-[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]            )
+            )
             continue
 
         # Radarr handles the failed-history event synchronously and returns only after
@@ -2700,8 +2698,7 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
 
                 response_status = str(
                     response.get("stat_string") or response.get("statString") or "accepted"
-
-[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]                )
+                )
                 db.observe_pending(grab.hash, "add-accepted: " + response_status)
                 logging.info(
                     "ADD_ACCEPTED_PENDING source=%s hash=%s stat=%s attempt=%d "
@@ -3313,5 +3310,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-[executed on device: MINI-Ubuntu (5af1d950-cbcd-44f8-a387-d31d9aa5f0f7)]
