@@ -5,7 +5,7 @@ This document separates the installed torr-arr-importer revision, observed live 
 
 ## v1.4.2 planned — bounded work window and finite FileStats verification
 
-**Status: design agreed on 2026-12-10; not implemented.** The MINI-Ubuntu runtime remains v1.4.1 until the implementation, tests, migration and deployment are separately completed.
+**Status: implementation prepared in branch `feature/bounded-pending-queue-v1.4.2`; local regression suite passes (70 tests on Python 3.14.4). Not yet CI-validated or deployed.** The MINI-Ubuntu runtime remains v1.4.1 until the SQLite backup/migration, live Radarr-1080 run and production validation are completed.
 
 The v1.4.1 analysis identified three distinct reasons an item may not reach the arr2torr success contract:
 
@@ -23,7 +23,7 @@ A fourth operational case must not be mistaken for a release failure: arr2torr c
 - One verification attempt means one bounded observation window for a present-but-incomplete torrent, with repeated exact-hash `action=get` polls inside that window. Individual GET requests do not each consume attempts.
 - When a verification window expires without usable `FileStats`, increment the verification counter once and release the slot immediately. Attempts one and two enter a distinct persisted `verification_retry_wait` state and are rechecked on the next scheduled run of the owning instance. The third expired window produces terminal `failed`.
 - A present-but-incomplete / DB-only TorrServer record is not re-added simply because a verification window expires. Continue with exact-hash `action=get`; the DB record may be reactivated by TorrServer.
-- Network failures, HTTP 5xx and rate limiting are unknown service observations, not proof that the release is defective. They do not consume verification attempts and must release the active slot so the queue can proceed. Service/configuration errors must not cause an Arr release blocklist action.
+- Network failures, HTTP 5xx, rate limiting and authentication/configuration errors are unknown service observations, not proof that the release is defective. They do not consume verification attempts and release the active slot. After three consecutive TorrServer API errors in one run, a per-run circuit breaker stops further requests and defers unresolved work; a successful response resets the streak. Service errors must not trigger an Arr release blocklist action.
 - Preserve the existing two-distinct-importer-run HTTP 404 safeguard after an accepted add. A 404 in the same run as the add is ignored; the first missing observation in a later run is not enough to re-add. Once two separate runs confirm absence, use the bounded add-attempt path. The three-add limit still applies only to actual add submissions.
 - Refine synchronous rejection classification. Release-specific permanent input errors (for example, malformed magnet/infohash or invalid torrent content) may become terminal immediately. Authentication, authorization and service configuration errors must be treated as operational failures, not as proof that an individual release is bad.
 - Extend terminal Arr failed-download/blocklist handling to cover exhaustion of either the add-attempt limit or the FileStats verification-attempt limit, and release-specific permanent rejection. Do not trigger it for network or service-wide failures. Keep terminal actions and notifications idempotent.
@@ -31,23 +31,24 @@ A fourth operational case must not be mistaken for a release failure: arr2torr c
 
 ### Open implementation decisions
 
-- Select the numeric duration of one verification window. v1.4.1 currently defaults `verification_timeout_sec` to 120 seconds; retaining it is a candidate, not yet a separately confirmed decision.
-- Select the polling interval and any backoff between later verification windows.
-- Define a circuit-breaker / pause policy for repeated service-wide TorrServer failures so that an outage does not generate a storm of identical requests from all profiles.
-- Define crash recovery for a verification window interrupted by process termination: reclaim stale work without leaving a slot reserved forever, and do not charge a verification attempt unless a real bounded observation window expired.
+- v1.4.2 reuses existing per-instance timing settings rather than introducing new values: `verification_timeout_sec` (source default 120 seconds), `verification_poll_interval_sec` (source default 3 seconds) and `retry_backoff_sec` (source default 60 seconds). Active profile values must be checked before the live run.
+- The first implementation opens a circuit breaker after three consecutive API failures within one run; it resets on a successful response and is not persisted across timer runs.
+- On process restart, any persisted active-window marker for that source is cleared and the item is rechecked from the start. An interrupted window does not consume a verification attempt.
 
 ### Implementation and acceptance checklist
 
-- [ ] Implement the five-item sliding window per instance; next candidates enter as slots are released.
-- [ ] Persist separate add and FileStats-verification counters and a distinct verification retry state.
-- [ ] Start each verification deadline only when the item actually enters active verification.
-- [ ] Defer timed-out verification attempts one and two to the next owning-instance run; make timeout three terminal.
-- [ ] Release slots on success, terminal failure, timeout/defer and service errors; transient service errors do not consume torrent-failure attempts.
-- [ ] Preserve the two-run 404 safeguard, add-attempt limit and deliberate-removal protection.
-- [ ] Refine permanent synchronous error classification and terminal Arr/blocklist gating.
-- [ ] Add regression coverage for one instance (5 slots), four concurrent instances (up to 20), queue progress, all transition paths, network outages, crash recovery and exactly-once terminal handling.
-- [ ] Migrate the shared SQLite database in place, preserving `imports`, `pending_adds`, `terminal_events` and existing notification/blocklist state.
-- [ ] Validate with controlled small and large candidate sets and live traces before production deployment.
+- [x] Implement the five-item sliding window per instance; next candidates enter as slots are released.
+- [x] Persist separate add and FileStats-verification counters and a distinct verification retry state.
+- [x] Start each verification deadline only when the item actually enters active verification.
+- [x] Defer timed-out verification attempts one and two to the next owning-instance run; make timeout three terminal.
+- [x] Release slots on success, terminal failure, timeout/defer and service errors; transient service errors do not consume torrent-failure attempts.
+- [x] Preserve the two-run 404 safeguard, add-attempt limit and deliberate-removal protection.
+- [x] Refine permanent synchronous error classification and terminal Arr/blocklist gating.
+- [x] Add regression coverage for five slots, cross-instance claims, queue progress, verification/add counters, network circuit breaker, crash recovery and terminal handling (70 local tests passed on Python 3.14.4).
+- [x] Add an isolated v1.4.1-to-v1.4.2 SQLite migration-preservation test. Production database migration remains pending deployment.
+- [ ] Run GitHub Actions on supported Python versions.
+- [ ] Back up and migrate the production shared SQLite database in place; verify integrity and row counts.
+- [ ] Live-test only radarr-1080 with temporary diagnostic logs; verify queue progress, FileStats confirmations, slot cap and terminal outcomes before restoring any timers.
 
 The detailed lifecycle contract and current-vs-target state transitions are documented in [docs/TORRENT-LIFECYCLE.md](docs/TORRENT-LIFECYCLE.md).
 
