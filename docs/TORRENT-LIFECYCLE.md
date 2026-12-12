@@ -1,10 +1,10 @@
 # Torrent lifecycle and state transitions
 
-**Release candidate:** torr-arr-importer v1.4.4 adds FileStats persistence and post-commit cache drop. The MINI-Ubuntu production deployment remains v1.4.3 until backups are verified.
-**Queue/state model:** v1.4.2 bounded verification window, retained in v1.4.4.
+**Production baseline:** torr-arr-importer v1.4.4 is installed and isolated-live-tested on MINI-Ubuntu (2026-12-12).
+**Scheduler candidate:** v1.5.0 introduces independent per-hash verification workers and one shared five-row SQLite slot pool; not yet deployed.
 **TorrServer behavior examined:** MatriX.145.
 
-This document describes the v1.4.4 candidate lifecycle. The deployment gate and the v1.4.3 production baseline are recorded in [ROADMAP.md](../ROADMAP.md).
+This document describes the deployed v1.4.4 lifecycle and the v1.5.0 scheduler candidate. Exact deployment state and acceptance gates are recorded in [ROADMAP.md](../ROADMAP.md).
 
 ## 1. What counts as success
 
@@ -42,6 +42,7 @@ All four Arr profiles share one SQLite database.
 |---|---|
 | `imports` | Exact infohash passed the usable-FileStats success contract. |
 | `torrent_file_stats` | The ordered file ID/path/length list, schema version, SHA-256, capture timestamp and durable drop lifecycle for a hash verified by v1.4.4 or later. |
+| verification_slots | v1.5.0 global semaphore with exactly five rows; each row is owned by one profile and at most one active hash/worker. |
 | `torrent_file_stats.cache_drop_status = pending` | FileStats are committed; the immediate drop failed or is due for retry. |
 | `torrent_file_stats.cache_drop_status = in_progress` | One importer has claimed the drop request; claims older than 15 minutes are recoverable after interruption. |
 | `torrent_file_stats.cache_drop_status = dropped` | TorrServer acknowledged the drop request; its database record remains. |
@@ -60,7 +61,7 @@ All four Arr profiles share one SQLite database.
 3. Process due pending rows owned by this Arr instance before admitting new candidates.
 4. Check only relevant exact hashes with TorrServer `action=get`; ordinary and rebuild processing do not call the full-inventory `action=list`.
 5. If a candidate is absent and the retry policy permits it, prepare the release metadata and send one `action=add`.
-6. Inspect the immediate response. If valid FileStats are already present, confirm the import. Otherwise queue the hash for bounded verification.
+6. Inspect the immediate response. If valid FileStats are already present, confirm the import. Otherwise hand the hash to a dedicated verification worker in v1.5.0; the worker polls independently of subsequent candidate preparation.
 7. Promote a hash to `imports` only after the exact-hash FileStats success contract is satisfied.
 8. Persist FileStats, `imports` and pending-row removal atomically. After commit, issue `action=drop`; failed/interrupted drops are recorded for later retry.
 
@@ -70,11 +71,13 @@ For recognized Prowlarr proxy URLs shaped like `/{numeric_indexer_id}/download` 
 
 The API key, protected `link`, all other query parameters and the infohash are preserved. Magnets, direct indexer URLs and other non-Prowlarr URLs are left unchanged. The original Arr release title remains the separate TorrServer `title`. This change addresses the production HTTP 414 case without renaming the selected Arr release.
 
-### 4.2 Five-slot sliding verification window
+### 4.2 Independent workers and shared global slots (v1.5.0 candidate)
 
-Each importer instance may have at most five hashes in active unresolved work. The same window handles eligible existing pending hashes and new candidates; pending work due for observation is prioritized. The cap is per instance, not global. With four concurrent profiles, the theoretical aggregate is 20 active hashes; shared SQLite claims prevent two instances from processing the same hash concurrently.
+All Arr instances share exactly five rows in the SQLite verification_slots table. The slot_no primary key is global, not scoped to an instance. A row records its owner, active hash, claim token, run ID and lease/heartbeat. The hard limit is five active verification hashes total across Radarr-1080, Radarr-4K, Sonarr-1080 and Sonarr-4K; there is no per-profile setting, no master profile and no borrowing.
 
-When a hash is confirmed, becomes terminal or is deferred, its slot is released immediately and the next eligible hash can enter. The importer does not construct an unbounded verification queue and then process it serially.
+The producer reserves a free slot from the five-slot global pool before the initial exact-hash GET that may lead to a new ADD and unresolved verification. If FileStats are not ready, that hash is assigned to one worker thread, with its own DB connection, client and claim token. The worker polls only that exact hash, at the configured interval, while the producer continues candidate preparation and later ADDs. This removes the old synchronous scheduler gap in which a later slow candidate could prevent an already-active hash from being checked.
+
+When a hash is confirmed, becomes terminal, expires or is deferred, its worker releases the exact global slot lease. FileStats/import commit and action=drop remain ordered; the durable drop retry queue is not part of slot ownership. The per-profile process lock makes an occupied row from an earlier process an abandoned lease on the next run; the profile recovers it without consuming a verification attempt. It never recovers a lease owned by another profile.
 
 ### 4.3 Independent add and verification counters
 
@@ -162,6 +165,6 @@ The migration creates the table in place and never backfills old `imports` rows.
 
 ## 7. Production validation and scope boundaries
 
-The v1.4.3 production baseline and the v1.4.4 pre-deployment gate are documented in [ROADMAP.md](../ROADMAP.md). On 2026-12-10 the final shared SQLite check returned `integrity_check=ok`; imports=3746; pending_adds=1148 (all terminal `failed` rows); terminal_events=2; there were no active `pending` rows. All four systemd timers were enabled and had future scheduled executions.
+The v1.4.4 production baseline and v1.5.0 scheduler acceptance gates are documented in [ROADMAP.md](../ROADMAP.md). On 2026-12-12 the isolated three-hash v1.4.4 run persisted three FileStats rows and completed three cache drops; SQLite integrity_check returned ok. All four importer timers remain stopped intentionally.
 
 The 2026-12-10 functional validation confirms the importer-to-TorrServer hand-off and usable FileStats. That batch did not re-test downstream torr2strm file generation, Jellyfin ingestion or playback; the existing end-to-end chain was separately exercised on 2026-10-21. Repeating downstream playback for each importer release is not a publication gate.

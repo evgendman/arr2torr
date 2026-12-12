@@ -4,7 +4,7 @@
 
 arr2torr is the project and documentation home for **torr-arr-importer**, a polling service that transfers releases selected with **Grab** in Radarr or Sonarr directly to the TorrServer API. It is intended for a media workflow where the user wants to start streaming from TorrServer, then expose those streams to a media library through STRM files or another integration.
 
-**Production baseline (2026-12-12): torr-arr-importer v1.4.3 remains installed on MINI-Ubuntu** at `/opt/torr-arr-importer/importer.py`; SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. All four Radarr/Sonarr 1080p/4K timers are enabled. The last verified shared database state was `integrity_check=ok`, 3,746 confirmed imports and 1,148 terminal `failed` rows; there were no active `pending` rows. **v1.4.4 adds persistent FileStats storage and post-persistence TorrServer cache release. It is being prepared for rollout; production replacement and SQLite migration are deliberately held until the current executable and database have been backed up.** See [ROADMAP.md](ROADMAP.md).
+**Production baseline (2026-12-12): torr-arr-importer v1.4.4 is installed on MINI-Ubuntu** at /opt/torr-arr-importer/importer.py; source SHA-256 b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3. The pre-upgrade executable and SQLite backup were verified at /var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500. The v1.4.4 validation run confirmed three FileStats snapshots and three TorrServer cache drops; the shared database integrity check passed. All four importer timers are currently stopped intentionally while the v1.5.0 scheduler work is prepared. v1.5.0 is a development candidate and has not been installed on production services. See [ROADMAP.md](ROADMAP.md).
 
 ## Why this exists
 
@@ -64,7 +64,7 @@ With the usual five-minute timer, a successfully grabbed release is normally tra
 - In v1.4.4, persists the validated file inventory in a dedicated `torrent_file_stats` table in the shared SQLite database before issuing TorrServer `action=drop`; the TorrServer database record is retained.
 - Keeps drop attempts in a durable retry queue. A failed or interrupted drop is retried in a later importer run; only five due drops are retried per invocation.
 - Atomically claims new hashes in shared SQLite and checks only relevant exact hashes with TorrServer `action=get`; ordinary and rebuild processing do not call `action=list`.
-- Uses a sliding verification window of at most five in-flight hashes per importer instance, shared by due pending items and new candidates. A freed slot is immediately reused; a slow hash does not hold up the remaining queue.
+- In v1.5.0, stores exactly five shared verification-slot rows in SQLite for all four profiles. Any profile can atomically claim one free slot; the aggregate number of active verification workers across Radarr/Sonarr is never greater than five.
 - Gives each hash its own `verification_timeout_sec` deadline (default 120 seconds). The first two expired windows enter `verification_retry_wait`; the third becomes terminal `failed`. Read-only GET polls do not consume add attempts.
 - Defers service/network failures without charging torrent-failure counters and opens a per-run circuit breaker after three consecutive TorrServer API errors.
 - Recognizes long Prowlarr `/{indexer_id}/download` proxy URLs and shortens only the non-essential `file` query value to `t`, preserving the protected link and other parameters.
@@ -74,11 +74,11 @@ With the usual five-minute timer, a successfully grabbed release is normally tra
 - Uses separate per-instance configuration and lock files, while sharing the import-history database.
 - Redacts API-key-like URL parameters from logs and exceptions.
 
-## Asynchronous add verification, FileStats persistence and cache release (v1.4.4)
+## Asynchronous add verification, FileStats persistence and cache release (v1.4.4; scheduler redesign in v1.5.0)
 
 TorrServer may acknowledge an add request before metadata acquisition completes. The immediate response is inspected, but only a validated, non-empty `FileStats` structure for the exact expected infohash can confirm success. An HTTP 200 response, an echoed hash, or a status such as `Torrent added`, `Torrent working` or `Torrent in db` is not sufficient.
 
-The importer checks eligible existing pending hashes and new Arr candidates through exact-hash `action=get`. It submits `action=add` only when the hash is absent and the retry policy allows it. Existing due pending work is prioritized. Each importer instance runs a sliding window capped at five active hashes; when one hash succeeds, reaches terminal failure or is deferred, its slot is released for the next candidate.
+The importer checks eligible existing pending hashes and new Arr candidates through exact-hash action=get. It submits action=add only when the hash is absent and the retry policy allows it. Existing due pending work is prioritized. In v1.5.0, all four Arr profiles share exactly five verification slots in one SQLite table. Each unresolved hash gets its own worker, which polls independently while the candidate producer prepares or submits later candidates. A sixth unresolved candidate is not checked or added until one of the five global slots is released.
 
 Each active hash has its own `verification_timeout_sec` deadline (default 120 seconds). One expired observation window increments `verification_attempt_count` once. The first two expired windows persist `verification_retry_wait` for the next run of the owning instance; the third produces terminal `failed`. This counter is separate from `attempt_count`, which increments only for an actual TorrServer `action=add` submission (maximum three). Repeated GET polls do not consume either add attempts or multiple verification attempts.
 
@@ -176,7 +176,7 @@ Eligible work for the current run is the union of due pending work and new candi
 
 A hash in **I** is excluded without querying TorrServer, preserving the deliberate-removal safeguard. A terminal `failed` row in **P** is historical state, not active queue work; it is not silently re-armed. A hash claimed by another instance is not claimed or added again. When a pending verification window expires, the hash is deferred for a later run of its owning instance.
 
-Only the hashes admitted into the current instance's five-slot sliding window are queried through exact-hash TorrServer `action=get`. `action=add` is sent only when the exact hash is absent and the persisted retry policy permits another submission. No complete TorrServer list is fetched.
+Only hashes admitted into one of the five shared global slots are queried through exact-hash TorrServer action=get. The hard limit is five active verification hashes across all four profile services combined, not five per profile. Dedicated workers poll admitted hashes independently; a slow Arr lookup, URL resolution or later candidate add no longer blocks checks for hashes already under verification. If all five slots are occupied, further candidate GET/ADD operations wait for a later freed slot or a later timer run. A hash already held by another profile is skipped without stopping the rest of the candidate list. On process restart, a profile recovers only abandoned slot leases carrying its own instance name; it never clears another profile's live lease.
 
 For an intentional historical resynchronization, `--rebuild` ignores **I** for that execution but still uses exact-hash checks and shared pending claims. It does not erase SQLite state or remove the deliberate-removal memory for other hashes.
 

@@ -1,6 +1,20 @@
 # Changelog
 
-## torr-arr-importer v1.4.4 — persist FileStats and release TorrServer runtime cache (release candidate; production rollout pending backup)
+## torr-arr-importer v1.5.0 — independent FileStats workers and shared global SQLite slot pool (development candidate)
+
+- Replace the synchronous shared-carousel polling loop with independent per-hash worker threads. A worker polls its exact hash while the producer resolves Arr metadata, prepares later candidates or submits another add; slow synchronous work no longer stalls reads for hashes already waiting for FileStats.
+- Add a shared SQLite verification_slots table containing exactly five global rows, keyed by slot_no. Every Radarr/Sonarr profile reserves from this same pool; aggregate active verification is hard-capped at five.
+- Use one fixed global capacity of five rather than per-profile quotas. There is no max_in_flight TOML option, master profile or slot borrowing.
+- Reserve one global slot atomically before an initial hash GET/possible add can lead to unresolved verification. Each occupied slot has exactly one worker and at most one outstanding exact-hash GET at a time.
+- On successful verification, atomically persist FileStats/import history and delete the pending row, then send action=drop; release the verification slot after that sequence. Drop failures continue through their existing durable retry queue and do not occupy a verification slot indefinitely.
+- Keep the five global slot rows fixed. A profile releases only its own leases; process restart recovery cannot release a lease owned by another profile.
+- Recover occupied rows left by a crashed process when the same profile starts again under its instance lock. Clear the stale verification marker, release the abandoned global slot and resume exact-hash recovery without incrementing verification_attempt_count.
+- Give each worker its own SQLite connection; all slot claims/releases are short atomic transactions. The producer's connection is never shared across threads.
+- Add regression coverage for the global five-slot cap, cross-profile contention, no duplicate hash slot, crash recovery restricted to the owning profile, and independent verification under blocked subsequent-candidate preparation.
+- Validation so far: local Python 3.14 compile succeeded; 96 unit tests and 15 subtests passed. A concurrent per-hash deadline test uses real time to avoid an artificial shared-clock race. Multi-version CI, source review and production dry-run/deployment are still release gates.
+- Deployment: not installed on MINI-Ubuntu. v1.4.4 remains the production executable; all four timers remain intentionally stopped while the candidate is prepared.
+
+## torr-arr-importer v1.4.4 — persist FileStats and release TorrServer runtime cache (installed and isolated-live-validated; 2026-12-12)
 
 - Additive SQLite migration creates `torrent_file_stats`; existing `imports`, `pending_adds` and terminal history are preserved.
 - After FileStats for an exact infohash pass validation, persist the ordered file inventory (file ID, relative path and length) plus schema version, capture timestamp and SHA-256 checksum.
@@ -9,8 +23,8 @@
 - Track drop attempts in the same row. Network/API failures and interrupted attempts remain retryable; later importer invocations retry at most five due/stale drops, with a five-minute retry delay and a 15-minute stale-claim lease. A new verification preserves another profile’s active drop claim instead of issuing a concurrent duplicate.
 - Do not backfill old `imports` rows or scan/reactivate the existing TorrServer inventory during migration. FileStats are saved only for hashes whose valid structures are actually observed by v1.4.4.
 - Keep the existing five-slot verification window, add retry rules, deliberate-removal safeguard, blocklist/notification behavior and all four profile configuration formats unchanged.
-- **Validation:** 89 unit tests pass locally on Python 3.14; `py_compile` and `git diff --check` pass. Tag-specific CI matrix and production installation are release gates; production rollout is pending a verified backup of the current executable and SQLite database.
-- **Deployment:** not yet installed on MINI-Ubuntu. The current production executable remains v1.4.3 until pre-upgrade backups are verified.
+- **Validation:** 89 unit tests passed locally on Python 3.14; GitHub CI and the exact source SHA check passed before deployment.
+- **Deployment:** installed on MINI-Ubuntu after verified pre-upgrade backups. The isolated radarr-1080 run persisted three FileStats rows, completed three action=drop requests, and left the shared SQLite database at integrity_check=ok. All four importer timers were intentionally left stopped for v1.5.0 scheduler work.
 
 ## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (installed, production-live-validated, merged and released; 2026-12-10)
 

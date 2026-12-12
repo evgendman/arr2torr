@@ -1,34 +1,37 @@
 # Operations and troubleshooting
 
-## Understand the v1.4.4 FileStats and cache-release cycle
+## Understand the v1.5.0 independent FileStats-worker cycle
 
 A normal cycle for one Radarr/Sonarr instance performs:
 
-1. `START` — selected source, Arr type, category and target quality lane.
-2. `HISTORY` — fetch and deduplicate the configured Arr Grabbed history.
-3. Read the shared SQLite import and pending state. Confirmed imports and terminal failures are not blindly re-added.
-4. Prioritize eligible pending hashes owned by the instance, then admit new candidates into the sliding verification window.
-5. Check only exact infohashes with TorrServer `action=get`. Submit `action=add` only when absent and permitted by the bounded retry state.
-6. Keep no more than five hashes in active verification per instance. A completed, terminal or deferred item releases its slot immediately.
-7. Poll unresolved hashes with exact-hash `action=get` until usable FileStats arrive, the hash's verification window expires, or a service error defers the work.
-8. On verification timeout, increment `verification_attempt_count` once for the window: attempts one and two move to `verification_retry_wait`; timeout three becomes terminal `failed`.
-9. On usable FileStats, atomically save the ordered file inventory and promote the hash into `imports`.
-10. Only after SQLite commit, send TorrServer `action=drop`. If it fails, keep a durable retry marker.
-11. `DONE` — reports submitted/added/failed counts, pending-row total and elapsed time. The pending-row total may include terminal `failed` history; inspect SQLite status by source to determine whether any active work remains.
+1. START — selected source, Arr type, category and target-quality lane.
+2. HISTORY — fetch and deduplicate the configured Arr Grabbed history.
+3. Read the shared SQLite import/pending state and reconcile the five global verification_slots rows, recovering only abandoned leases owned by this profile.
+4. Read due pending hashes owned by this profile before new Arr candidates.
+5. Atomically reserve one free row from the shared global five-slot pool before the initial exact-hash GET that may lead to unresolved verification.
+6. Run initial exact-hash GET, URL preparation and possible ADD in the producer thread. If FileStats are not ready, immediately hand the hash to its dedicated worker.
+7. Each worker polls its one hash independently while the producer handles later candidates. A slow Arr detail lookup, URL resolution, GET or ADD for a later item does not stall the already-running workers.
+8. On usable FileStats, atomically save the ordered file inventory and promote the hash into imports.
+9. Only after SQLite commit, send TorrServer action=drop. Release the verification slot when the worker finishes. A failed drop remains in the separate durable retry queue.
+10. On verification timeout, increment verification_attempt_count once for the window: attempts one and two move to verification_retry_wait; timeout three becomes terminal failed.
+11. DONE — reports submitted/added/failed counts, pending-row total and elapsed time. The pending-row total may include terminal failed history; inspect SQLite status by source to determine whether any active work remains.
 
-Ordinary and rebuild processing do not request the full TorrServer inventory. An idle run with no eligible new hashes, due pending observations or due cache-drop retries makes zero TorrServer requests. The five-item limit is per instance; up to four concurrent profiles may have 20 active hashes in aggregate.
+All four profiles share exactly five global verification slots. The number of active workers across all services cannot exceed five. Each row records its owning profile. On restart after a crash, the same profile's ProcessLock allows it to recover only its own abandoned leases without charging a verification attempt; active slots belonging to other profiles remain intact.
+
+Ordinary and rebuild processing do not request the full TorrServer inventory. An idle run with no eligible new hashes, due pending observations or due cache-drop retries makes zero TorrServer requests.
 
 Useful log events:
 
-- `HISTORY`, `HASH_SYNC`, `DONE`: per-run source scan and outcome summary.
-- `VERIFY_QUEUED`, `VERIFY_WINDOW_PROGRESS`: current bounded-window activity and remaining candidates.
-- `PENDING_METADATA`: exact-hash GET found an object but usable FileStats are not ready.
-- `PENDING_WAIT_TIMEOUT`: this hash's bounded verification window expired; inspect its verification attempt count and whether it is deferred or terminal.
-- `VERIFY_DEFERRED_SERVICE_ERROR`, `TORRSERVER_CIRCUIT_OPEN`: operational/service errors deferred without charging torrent-failure attempts.
-- `PENDING_GET_MISSING`, `PENDING_MISSING_RESOLVED`: two-distinct-run 404 safeguard and its resolution.
-- `TERMINAL_RELEASE_FAILURES`: terminal release-specific failures for the run.
-
-For the long Prowlarr URL case, v1.4.3 normalizes recognized `/{indexer_id}/download` proxy URLs by changing only the non-essential `file` label to `t`; the API key and protected `link` value remain unchanged. The full Arr title is still passed separately to TorrServer.
+- VERIFY_SLOTS_READY: global five-slot pool initialized and abandoned leases recovered for this profile.
+- VERIFY_QUEUED, VERIFY_WORKER_STARTED, VERIFY_WORKER_FINISHED: assignment, worker lifecycle, outcome and poll count.
+- VERIFY_POLL (DEBUG): individual worker polling observation, FileStats readiness diagnosis and elapsed time.
+- VERIFY_GLOBAL_POOL_FULL: all five global slots are occupied; candidates are deferred without a TorrServer request.
+- VERIFY_SLOT_RELEASE_FAILED: slot-lease release failure requiring investigation.
+- PENDING_METADATA: initial exact-hash GET found an object but usable FileStats are not ready.
+- PENDING_WAIT_TIMEOUT: this hash's bounded verification window expired; inspect its verification attempt count and whether it is deferred or terminal.
+- VERIFY_DEFERRED_SERVICE_ERROR, TORRSERVER_CIRCUIT_OPEN: operational/service errors deferred without charging torrent-failure attempts.
+- PENDING_GET_MISSING, PENDING_MISSING_RESOLVED: two-distinct-run 404 safeguard and its resolution.
+- TERMINAL_RELEASE_FAILURES: terminal release-specific failures for the run.
 
 ## v1.4.4 FileStats persistence and cache drop
 
@@ -73,11 +76,11 @@ Two distinct safeguards follow:
 
 A newly encountered hash that already exists in TorrServer with usable FileStats is recorded in I as an observed, ready item. Its FileStats are validated before that record is made.
 
-## In-run verification and retry behavior (retained from v1.4.3)
+## Independent verification workers and retry behavior (v1.5.0 candidate)
 
 The immediate `action=add` response is checked for usable FileStats. `ADDED` is logged only when the exact expected hash has a non-empty usable file list, positive unique IDs and unique safe relative paths. An HTTP acknowledgement, echoed hash or status string such as `Torrent added`, `Torrent getting info`, `Torrent working` or `Torrent in db` is never sufficient on its own.
 
-The sliding verification window is capped at five active hashes per importer instance. It includes due existing pending items and new eligible candidates. A slot is released as soon as the hash is confirmed, terminally failed or deferred, and the next eligible hash can enter. The limit is per instance; four concurrent profiles can have up to 20 active hashes in aggregate.
+Every profile claims from the same five-row global verification_slots table. A slot is reserved before the initial exact-hash lookup and handed to one worker if verification remains necessary. The worker polls independently; it is not blocked by the producer's next candidate. All four profiles combined can have no more than five active verification hashes. When the pool is full, subsequent candidate GET/ADD operations are deferred; a hash already claimed by another profile is skipped without stopping other eligible candidates.
 
 Each hash has its own `verification_timeout_sec` deadline (default 120 seconds), starting when it enters active verification. A verification-window expiration increments `verification_attempt_count` once. The first two expirations move the row to `verification_retry_wait`; the third makes it terminal `failed`. This is separate from `attempt_count`, which increases only when the importer actually submits `action=add` (maximum three).
 

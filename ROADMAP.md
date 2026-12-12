@@ -1,8 +1,50 @@
 # Roadmap
 
+## v1.5.0 — independent FileStats workers and shared global SQLite slot pool
+
+Status: implementation in progress on feature/independent-filestats-workers-v1.5.0. The current local candidate compiles and passes 96 unit tests plus 15 subtests on Python 3.14.4. It has not yet passed the complete source review, supported-version CI matrix, or production integration validation. v1.4.4 remains installed on MINI-Ubuntu; production services and timers have not been changed by this branch.
+
+### Primary problem
+
+The v1.4.4 candidate queue performs candidate startup synchronously and polls unresolved hashes in a later round-robin sweep. A slow Arr metadata lookup, Prowlarr URL resolution, TorrServer GET or ADD for a later candidate can therefore delay the next GET for a hash already present in TorrServer. TorrServer may finish acquiring metadata during that delay, while the importer fails to collect FileStats before its own verification deadline. The next timer run then sends another GET to reacquire the same already-ready structure. This is avoidable request load, and the v1.5.0 change is intended to remove that scheduler dependency.
+
+### Target scheduler and ownership model
+
+- Keep one producer per profile run. It discovers existing due work and new Arr Grabbed hashes, and performs initial exact-hash GET / candidate preparation / ADD as required.
+- Immediately hand every unresolved hash to its own worker thread. The worker polls only that exact hash, independently of the producer and of other workers. Slow processing of the next candidate cannot block an active worker.
+- Each worker has its own SQLite connection and TorrServer HTTP client. A connection is never shared between threads. The slot claim, heartbeat and release are short atomic SQLite transactions.
+- The shared verification_slots table contains exactly five rows keyed by slot_no. Every profile claims from the same five rows; an occupied row records its owning instance_id, hash, unique claim token, run ID and lease/heartbeat.
+- The hard verification capacity is global and fixed at five across all four Radarr/Sonarr services. There is no per-profile quota, no max_in_flight config option and no borrowing. Any one profile can temporarily occupy all five slots if the other profiles have no active work.
+- Total concurrent verification capacity is five, irrespective of how many profile services run concurrently.
+- Reserve one global slot before starting an initial hash GET that may lead to unresolved verification. One occupied slot represents one hash and one worker; workers do not overlap GET requests for the same hash.
+- On FileStats success, preserve the v1.4.4 atomic commit (torrent_file_stats + imports + pending deletion), then send action=drop. Release the slot when the verification worker finishes. Drop retries remain independent of verification slots.
+- Keep the five global slot rows fixed. Each profile may release only leases carrying its own instance_id.
+- The per-instance ProcessLock guarantees only one process for that profile can recover its owned slot leases. On startup, recover abandoned rows owned by that profile, never rows owned by another running profile.
+- Keep the existing maximum of three add attempts, three expired FileStats verification windows, two-distinct-run 404 guard, circuit breaker, deliberate-removal protection, FileStats persistence, and durable cache-drop retry behavior.
+
+### Acceptance checklist
+
+- [x] Add exactly five shared global slot rows and atomic reservation across all profile instances.
+- [x] Record an owning instance_id, unique claim token and run lease on each shared slot; reserve a hash globally at most once.
+- [x] Recover abandoned leases only for the owning profile without disturbing other profiles or charging verification attempts.
+- [x] Give each verification worker its own SQLite connection and TorrServer client.
+- [x] Replace synchronous polling with independent workers and global five-slot back-pressure;
+- [x] Add tests for the five-slot global cap, cross-profile contention, owner-only abandoned-slot recovery, and FileStats retrieval/drop while later candidate preparation is blocked.
+- [ ] Review edge cases: producer shutdown while other profiles are active, circuit-breaker behavior across parallel workers, all slot-release exit paths, stale lease recovery, duplicate-hash skip behavior, and ambiguous drop outcomes.
+- [x] Run full local test suite (96 tests + 15 subtests); repeat race-sensitive tests before release.
+- [ ] Pass GitHub Actions on Python 3.11, 3.12 and 3.14, including compilation and exact version check.
+- [ ] Review documentation consistency and git diff --check.
+- [ ] Create and verify pre-upgrade backups before any deployment.
+- [ ] Run first isolated production validation with timers still stopped; observe exact worker/slot/GET/FileStats/drop timings. Do not start all profile timers until the test results are reviewed.
+- [ ] Update this roadmap with the observed deployment SHA, SQLite checks and measured verification latency.
+
+### Main regression acceptance
+
+A pending hash already accepted by TorrServer must continue receiving exact-hash GET observations at its configured poll interval even while the producer is intentionally blocked in a subsequent candidate's Arr metadata lookup or URL preparation. The test must prove that the earlier hash's usable FileStats are committed and its cache drop is sent before that subsequent producer operation is unblocked. This is the core acceptance test, not just a generic thread-count assertion.
+
 ## v1.4.4 — FileStats persistence and unconditional TorrServer runtime-cache release
 
-**Status: implementation and local tests are complete in the release candidate branch; production deployment is pending pre-upgrade backups.** The installed MINI-Ubuntu baseline remains v1.4.3. No production code, timers or SQLite state have been changed by preparing this candidate.
+**Status: implemented, backed up, deployed and live-tested on MINI-Ubuntu on 2026-12-12.** Installed v1.4.4 source SHA-256: b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3. The pre-upgrade executable and SQLite backup were verified under /var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500. The isolated radarr-1080 run added/confirmed three hashes, persisted three FileStats rows, and recorded three successful cache drops. Post-run database check: integrity_check=ok, imports=4472, pending_adds=1381, terminal_events=2, FileStats rows=3, drop status dropped=3. All four timers were left stopped intentionally pending scheduler redesign; v1.5.0 is not deployed.
 
 ### Motivation
 

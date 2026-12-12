@@ -2,7 +2,7 @@
 
 This guide covers initial setup, configuration and operational safeguards. The in-place upgrade procedure below is a historical record of the v1.3.4 FileStats-verification update performed on MINI-Ubuntu on 2026-10-29; it is not a current upgrade recipe and should not be rerun on that host. Adapt the four-instance examples to the actual addresses, ports and API keys in your installation.
 
-> **Current MINI-Ubuntu production baseline (2026-12-12):** v1.4.3 remains installed at `/opt/torr-arr-importer/importer.py` (SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`). v1.4.4 adds the `torrent_file_stats` table and post-commit `action=drop`; its production installation is pending verified backups of the current executable and shared SQLite database. Do not run the installer or allow the v1.4.4 service to initialize the production DB until those backups have been checked. The existing v1.4.3 migration history and four enabled timers are recorded in [ROADMAP.md](../ROADMAP.md). This status banner is informational, not an upgrade procedure.
+> **Current MINI-Ubuntu production baseline (2026-12-12):** v1.4.4 is installed at /opt/torr-arr-importer/importer.py (source SHA-256 b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3). The verified pre-upgrade backup is under /var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500. Its isolated three-hash run passed FileStats persistence and cache drop; all four timers were intentionally left stopped for v1.5.0 scheduler work. v1.5.0 is not deployed. This status banner is informational, not an upgrade procedure.
 
 > **Historical deployment status (2026-10-29):** at that time `/opt/torr-arr-importer/importer.py --version` returned `1.3.5`; its `git hash-object` matched source blob `712d6f4a276602250a25c52c5f5ccf6b0af92667`. GitHub Actions [run #139](https://github.com/evgendman/arr2torr/actions/runs/40844001781) passed on Python 3.11 and 3.12 with 56 tests per version. Both Radarr's and Sonarr's terminal-failure blocklist paths had live log confirmation; see the [Roadmap](../ROADMAP.md) and [Operations](OPERATIONS.md).
 >
@@ -160,6 +160,10 @@ For other instances, use the matching config/*.toml.example file.
 - An empty log_file sends logs to the system journal only.
 
 For the second Radarr/Sonarr profile, replace the base URL, API key, name, category and target-quality value with those belonging to that instance.
+
+### Shared global verification cap
+
+All four profile services share a fixed global cap of five active FileStats verifications. No max_in_flight TOML option is used. Each profile claims one of the same five SQLite verification_slots rows; if all five are occupied, additional candidate GET/ADD operations are deferred until a slot is freed. On restart, a profile recovers only abandoned slots carrying its own instance_id and never releases another profile's live lease.
 
 ## Radarr and Sonarr terminal-failure blocklisting
 

@@ -1,6 +1,6 @@
 # Architecture and state model
 
-This document describes the v1.4.4 release candidate and its additive state model. The production deployment baseline on MINI-Ubuntu remains v1.4.3 until pre-upgrade backups are verified. The v1.4.3 runtime/CI/production record is retained below as historical baseline: SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`, 77 tests passed on Python 3.11/3.12/3.14, 3,746 imports, 1,148 terminal failed rows and no active pending rows.
+This document describes the v1.5.0 scheduler candidate layered on the deployed v1.4.4 FileStats/cache-release state. On MINI-Ubuntu v1.4.4 is installed with source SHA-256 b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3; its three-hash isolated run passed FileStats and cache-drop checks. All four importer timers are currently stopped intentionally while v1.5.0 is developed. The prior v1.4.3 runtime/CI/production record remains historical below.
 
 ## 1. Source of truth
 
@@ -61,9 +61,13 @@ The importer does not call `POST /torrents {"action":"list"}` in ordinary proces
 
 This request is made only for a new Arr hash or a hash that remains in a non-terminal pending state. Before the first get, the importer atomically claims the hash in the shared SQLite database. A competing Arr instance therefore skips the hash instead of issuing a duplicate get or add.
 
-The v1.4.2/v1.4.3 design, retained by v1.4.4, uses a **sliding verification window capped at five in-flight hashes per importer instance**. Existing eligible pending hashes are considered before new candidates. When a hash is confirmed, terminally failed, or deferred after its bounded observation window, its slot is released and the next eligible hash can enter; the importer does not build an unbounded in-memory queue and wait for it serially. The cap is per instance, so four concurrent instances can have up to 20 in-flight hashes in aggregate. The shared SQLite claim prevents duplicate work on the same hash across instances.
+The v1.5.0 scheduler uses one shared SQLite verification_slots table with exactly five rows keyed by slot_no. All four Radarr/Sonarr services claim from the same pool; there is no per-profile quota or max_in_flight setting. The total number of active verification hashes across all processes is therefore hard-capped at five.
 
-Each in-flight hash is polled by exact-hash `action=get` at the configured interval. Each hash has its own `verification_timeout_sec` deadline (default 120 seconds), measured from entry into active verification. A timeout ends that hash's current observation window and releases its slot; it does not block the rest of the queue.
+The candidate producer performs synchronous initial GET/preparation/ADD operations. Whenever a hash remains unresolved, it is handed to a dedicated worker immediately. That worker owns its exact hash, one of the five global slot leases, a separate SQLite connection and its own TorrServer client. It polls at the configured interval while the producer works on later candidates. Thus a slow Arr detail lookup or URL resolution cannot postpone an already-active hash's next FileStats read. One worker performs no more than one GET for its hash at a time.
+
+A global slot is reserved before an initial hash GET that may lead to unresolved verification. It remains occupied through validation, the atomic FileStats/import commit and the immediate cache-drop request; the durable cache-drop retry path itself is independent and never needs a verification slot. Each hash has its own verification_timeout_sec deadline (default 120 seconds), measured from entry into active verification.
+
+Each occupied slot records the owning instance_id. A profile's ProcessLock ensures only one process for that profile can manage its leases. On its next start, only occupied rows carrying that profile's instance_id can be treated as abandoned and recovered; slots owned by other profiles remain untouched. This prevents a restarted Radarr process from clearing a live Sonarr worker's lease.
 
 Relevant outcomes:
 
@@ -77,7 +81,7 @@ Relevant outcomes:
 
 Network errors, HTTP 5xx, rate limiting and authentication/configuration errors are unknown service observations, not evidence that a torrent is absent or defective. They do not consume add or verification attempts. After three consecutive TorrServer API errors in one run, a per-run circuit breaker stops further API work and defers unresolved hashes; a successful response resets the error streak.
 
-TorrServer MatriX.145 `action=get` can invoke its database-backed reload path when a hash exists in the TorrServer database but is not active in memory. Such a response commonly reports `Torrent in db` without usable FileStats. The same run's subsequent carousel reads observe the reload; the importer does not send a duplicate metadata-activation `add`.
+TorrServer MatriX.145 `action=get` can invoke its database-backed reload path when a hash exists in the TorrServer database but is not active in memory. Such a response commonly reports `Torrent in db` without usable FileStats. An independent worker continues exact-hash GET observations at the configured interval while the producer processes other candidates; the importer does not send a duplicate metadata-activation `add`.
 
 If a process is interrupted, persisted active-window markers for that source are recovered without charging a verification attempt; the item is rechecked in a later run.
 
@@ -93,7 +97,7 @@ In normal mode, a hash in **I** is excluded without querying TorrServer. A hash 
 
     New candidates = A − I − P
 
-For each source instance, the importer admits eligible work into the five-slot sliding window. Existing pending rows that are due for observation take priority; once a slot is released, the next eligible pending hash or new candidate is admitted. Separate instance runs may operate concurrently, but the shared SQLite claim prevents the same hash from being processed by two instances at once.
+For each source instance, the importer admits eligible work by atomically claiming one of the five shared global slots. The aggregate cap applies across all four services. Existing pending rows that are due for observation take priority within each run; once a slot is released, another eligible profile/candidate can claim it. If all five are occupied, additional candidates do not receive an initial GET or ADD.
 
 Each hash enters active verification with its own `verification_timeout_sec` deadline (default 120 seconds). Repeated exact-hash `get` observations within that window do not each consume an attempt.
 
@@ -116,7 +120,7 @@ Every systemd instance uses its own configuration and default lock file, but the
 
     /var/lib/torr-arr-importer/state.db
 
-The shared database coordinates Radarr/Sonarr 1080p/4K instances. If two instances see the same new hash, both may discover it in their own Arr histories, but only one can atomically claim the shared pending row and submit \`add\`. Other instances see the shared claim and skip duplicate work.
+The shared database coordinates Radarr/Sonarr 1080p/4K instances. If two instances see the same new hash, both may discover it in their own Arr histories, but only one can atomically claim the shared pending row and submit add. Other instances see the shared claim and skip duplicate work. The verification_slots table is the global semaphore: it has exactly five rows keyed by slot_no and records each occupied row's instance_id, torrent_hash, claim_token, run_id, lease_started_at and heartbeat_at. A partial unique index prevents one hash from occupying multiple slots. A profile can recover only abandoned occupied rows owned by itself; it never resets another profile's active lease.
 
 A hash confirmed in \`imports\` is not queried again in ordinary mode, regardless of which Arr instance first observed it. If a user deliberately removes that torrent from TorrServer, normal timer runs do not resurrect it because the verified hash remains in SQLite. Use \`--rebuild\` only when intentionally repopulating a clean/new TorrServer or otherwise overriding this safeguard.
 
