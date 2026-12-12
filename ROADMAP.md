@@ -2,7 +2,7 @@
 
 ## v1.5.0 — independent FileStats workers with per-profile slot quotas
 
-**Status: implementation in progress on the clean branch `feature/v1.5.0-approved-per-profile-slots`, based directly on v1.4.4 commit `67c5655980411ae9acc9f341ee99026f35525321`. The architecture below was approved on 2026-12-12 and is binding.** The current local implementation passes 105 tests plus 15 subtests on Python 3.14.4; ten concurrency/capacity/shutdown/drop/worker-finalization scenarios passed 10 consecutive rounds (100/100). The supported-version GitHub Actions matrix and documentation audit have passed; final source review and production deployment gates remain. Nothing from this candidate is deployed.
+**Status: implementation and controlled live validation completed on MINI-Ubuntu on 2026-12-12.** The v1.5.0 source at PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428` is installed at `/opt/torr-arr-importer/importer.py` and its Git blob matches the PR source. The architecture below is binding. Local validation passed 105 tests plus 15 subtests on Python 3.14.4; ten concurrency/capacity/shutdown/drop/worker-finalization scenarios passed 10 rounds (100/100). GitHub Actions run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on Python 3.11, 3.12 and 3.14. Radarr-1080 completed a live quota sweep from 1 to 2 to 3 to 4 and back to 2, confirming slot caps, queueing without an initial GET/ADD at capacity, resumption when a slot is freed, quota reduction/draining and graceful shutdown. The other three profiles were not part of this live sweep. Final configuration of `max_in_flight = 3` in all four production TOMLs, verified pre-finalization backups, timer activation and GitHub publication remain outstanding; at the last systemd inspection all four timers were `enabled` but `inactive`.
 
 ### Problem and design objective
 
@@ -82,15 +82,28 @@ Hash A is accepted by TorrServer and handed to its verification worker. The prod
 
 ### Release and deployment gates
 
-- [ ] Complete code review against every binding requirement above; any mismatch blocks the release.
+- [ ] Complete final source review against every binding requirement above; any mismatch blocks the release.
 - [x] Run the full local test suite on Python 3.14.4: 105 tests and 15 subtests pass.
 - [x] Repeat ten concurrency/capacity/shutdown/drop/worker-finalization scenarios 10 times: 100/100 pass.
-- [x] Pass the supported GitHub Actions Python matrix: run [#207](https://github.com/evgendman/arr2torr/actions/runs/48985028637) passed on 3.11/3.12/3.14.
+- [x] Pass the supported GitHub Actions Python matrix: run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on 3.11/3.12/3.14.
 - [x] Audit README, CHANGELOG, Architecture, Installation, Operations, Torrent Lifecycle and all four profile TOML examples; preserve historical v1.4.x sections and label v1.5.0 separately as an unreleased candidate.
 - [x] Run `git diff --check` after documentation updates.
-- [ ] Create and verify pre-upgrade executable and transactionally consistent SQLite backups before any deployment.
-- [ ] Keep production timers stopped during isolated validation. No production rollout or timer activation until implementation, tests, CI and backup gates are reviewed and explicitly approved.
-- [ ] Record the deployed artifact hash, backup verification, SQLite integrity and observed per-profile worker/slot/GET/FileStats/drop results only after an authorized deployment.
+- [ ] Verify the pre-finalization executable, four TOML configs and transactionally consistent SQLite backup created for the v1.5.0 rollout; confirm hashes and `PRAGMA integrity_check`.
+- [x] Keep all four production timers stopped during the controlled live validation sweep; no overlapping scheduled importer runs occurred.
+- [ ] Apply and verify `max_in_flight = 3` in all four production TOMLs, then activate all four timers after backup verification.
+- [ ] Record the final installed artifact hash, verified backup path/checksums, live SQLite integrity result, all four effective quotas and active timer state after finalization.
+
+
+### MINI-Ubuntu live v1.5.0 scheduler validation (2026-12-12)
+
+The live quota sweep used the production SQLite state and TorrServer endpoint, with only the Radarr-1080 profile's `max_in_flight` changed at each test stage. The sequence was 1 → 2 → 3 → 4 → 2; it did not change the other profiles.
+
+- At quota 4, the importer logged `active=4 configured=4` and `VERIFY_SLOT_QUOTA_FULL` with `get-add=not-sent queued=true`. The run completed with `submitted=13 added=9 failed=0 pending=1391` in 252.22 seconds. The worker log showed the slots released at completion.
+- At the final quota 2, logs showed `active=2 configured=2`, candidate queueing while both slots were occupied, and resumption after a worker released capacity. The run was intentionally stopped after the behavior had been demonstrated rather than waiting for the unrelated backlog to drain. It handled 25 candidates (`submitted=25 added=14 failed=0 pending=1396`, 678.25 seconds). On SIGTERM, the remaining worker logged `result=shutdown-deferred slot_released=true`; the process exited with status 0 and no importer process remained. All reviewed `VERIFY_WORKER_FINISHED` entries reported `slot_released=true`.
+- The same-second correspondence between arr2torr `CACHE_DROPPED` and TorrServer `Close cache` was observed. Subsequent first-time `METADATA_LOAD reason=file_stats_absent` / cache creation events occurred in the separate torr2strm source-cache-miss path; they were not evidence of arr2torr reopening its own dropped cache.
+- This live exercise validates the dynamic quota behavior on Radarr-1080. Cross-profile slot isolation and the corresponding owner-only state transitions are covered by the automated test suite; the other three production profiles were not run concurrently during this test.
+
+The live scheduler tests are complete; draining the remaining historical backlog is not a v1.5.0 acceptance gate. The final rollout is not yet complete: the requested quota of 3 for each profile and activation of all four timers have not been verified. The last read-only systemd inspection showed each timer `enabled` but `inactive`, with all four services inactive and no importer process running.
 
 ## v1.4.4 — FileStats persistence and unconditional TorrServer runtime-cache release
 
