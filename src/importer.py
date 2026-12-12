@@ -1188,6 +1188,24 @@ class StateDB:
                 self.conn.commit()
                 return "already_claimed"
 
+            # Occupied draining rows still consume concurrency until their
+            # current workers finish. Otherwise a quota decrease could admit
+            # replacement work into a freed low-numbered row while excess
+            # workers are still draining, temporarily exceeding the new quota.
+            active_capacity = self.conn.execute(
+                """SELECT COUNT(*) FROM verification_slots
+                   WHERE instance_id = ? AND retire_when_free = 0""",
+                (owner,),
+            ).fetchone()[0]
+            occupied_count = self.conn.execute(
+                """SELECT COUNT(*) FROM verification_slots
+                   WHERE instance_id = ? AND status = 'occupied'""",
+                (owner,),
+            ).fetchone()[0]
+            if int(occupied_count) >= int(active_capacity):
+                self.conn.commit()
+                return "no_free_slot"
+
             free_slot = self.conn.execute(
                 """SELECT slot_no FROM verification_slots
                    WHERE instance_id = ? AND status = 'free'

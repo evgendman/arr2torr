@@ -2,7 +2,7 @@
 
 ## v1.5.0 — independent FileStats workers with per-profile slot quotas
 
-**Status: implementation in progress on the clean branch `feature/v1.5.0-approved-per-profile-slots`, based directly on v1.4.4 commit `67c5655980411ae9acc9f341ee99026f35525321`. The architecture below was approved on 2026-12-12 and is binding.** The current local implementation passes 104 tests plus 15 subtests on Python 3.14.4; eight race/shutdown/drop/worker-finalization tests passed 10 consecutive rounds (80/80). The supported-version GitHub Actions matrix and documentation audit have passed; full source review and production deployment gates remain. Nothing from this candidate is deployed.
+**Status: implementation in progress on the clean branch `feature/v1.5.0-approved-per-profile-slots`, based directly on v1.4.4 commit `67c5655980411ae9acc9f341ee99026f35525321`. The architecture below was approved on 2026-12-12 and is binding.** The current local implementation passes 105 tests plus 15 subtests on Python 3.14.4; ten concurrency/capacity/shutdown/drop/worker-finalization scenarios passed 10 consecutive rounds (100/100). The supported-version GitHub Actions matrix and documentation audit have passed; final source review and production deployment gates remain. Nothing from this candidate is deployed.
 
 ### Problem and design objective
 
@@ -21,7 +21,7 @@ The v1.4.4 candidate flow can perform slow Arr metadata lookup, Prowlarr URL res
 
 - On startup/run, after acquiring that profile's ProcessLock, an instance reconciles only its own slot rows against its own `max_in_flight`.
 - When the configured quota increases, insert free rows for that profile until its own target count is reached.
-- When the quota decreases, select excess rows deterministically (highest `slot_no` first). Delete excess free rows immediately. Mark occupied excess rows as draining; do not assign them new work. Delete a draining row only after its current worker completes and releases it.
+- When the quota decreases, select excess rows deterministically (highest `slot_no` first). Delete excess free rows immediately. Mark occupied excess rows as draining; do not assign them new work. Draining workers continue to count against the new effective concurrency until they finish: a newly freed in-quota slot must not admit replacement work while total occupied rows are already at the reduced quota. Delete a draining row only after its current worker completes and releases it.
 - A quota change must not mutate any other profile's rows. Draining state survives restarts; if the same profile's quota later grows to include a draining row, that row becomes usable again.
 
 ### Producer, reservation and worker rules
@@ -74,7 +74,7 @@ The v1.4.4 candidate flow can perform slow Arr metadata lookup, Prowlarr URL res
 - [x] FileStats + imports + pending deletion commit atomically; the slot is released after commit and before cache-drop HTTP completion.
 - [x] Drop errors/retries do not retain verification slots; the inherited v1.4.4 durable drop tests cover retry recovery after interruption.
 - [x] Existing v1.4.4 regression suite passes, including exact-hash validation and persistence/drop tests.
-- [x] GitHub Actions run [#206](https://github.com/evgendman/arr2torr/actions/runs/48984830680) passed on Python 3.11, 3.12 and 3.14: compile, all tests and exact version check.
+- [x] GitHub Actions run [#207](https://github.com/evgendman/arr2torr/actions/runs/48985028637) passed on Python 3.11, 3.12 and 3.14: compile, all tests and exact version check.
 
 ### Main end-to-end acceptance scenario
 
@@ -83,9 +83,9 @@ Hash A is accepted by TorrServer and handed to its verification worker. The prod
 ### Release and deployment gates
 
 - [ ] Complete code review against every binding requirement above; any mismatch blocks the release.
-- [x] Run the full local test suite on Python 3.14.4: 104 tests and 15 subtests pass.
-- [x] Repeat eight race/shutdown/drop/worker-finalization tests 10 times: 80/80 pass.
-- [x] Pass the supported GitHub Actions Python matrix: run [#206](https://github.com/evgendman/arr2torr/actions/runs/48984830680) passed on 3.11/3.12/3.14.
+- [x] Run the full local test suite on Python 3.14.4: 105 tests and 15 subtests pass.
+- [x] Repeat ten concurrency/capacity/shutdown/drop/worker-finalization scenarios 10 times: 100/100 pass.
+- [x] Pass the supported GitHub Actions Python matrix: run [#207](https://github.com/evgendman/arr2torr/actions/runs/48985028637) passed on 3.11/3.12/3.14.
 - [x] Audit README, CHANGELOG, Architecture, Installation, Operations, Torrent Lifecycle and all four profile TOML examples; preserve historical v1.4.x sections and label v1.5.0 separately as an unreleased candidate.
 - [x] Run `git diff --check` after documentation updates.
 - [ ] Create and verify pre-upgrade executable and transactionally consistent SQLite backups before any deployment.

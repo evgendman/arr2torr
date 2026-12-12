@@ -307,6 +307,39 @@ class VerificationSlotTests(unittest.TestCase):
             self.assertEqual(db.verification_slot_counts("radarr-1080"), (2, 0))
             db.close()
 
+    def test_quota_decrease_counts_draining_workers_until_they_finish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self.open_db(Path(tmp))
+            db.reconcile_verification_slots("radarr-1080", 4)
+            claims = [
+                db.claim_verification_slot("radarr-1080", f"{i:040x}", "run")
+                for i in range(1, 4)
+            ]
+            self.assertTrue(all(isinstance(claim, tuple) for claim in claims))
+
+            db.reconcile_verification_slots("radarr-1080", 2)
+            slot1, token1 = claims[0]
+            slot3, token3 = claims[2]
+
+            # Freeing one non-draining slot must not admit a third active
+            # verification while two current workers (one draining) remain.
+            self.assertTrue(db.release_verification_slot("radarr-1080", slot1, token1))
+            self.assertEqual(
+                db.claim_verification_slot("radarr-1080", "9" * 40, "new-run"),
+                "no_free_slot",
+            )
+            self.assertEqual(db.verification_slot_counts("radarr-1080"), (2, 1))
+
+            # Once the excess draining worker exits, the profile may use the
+            # free in-quota row, never exceeding its new quota of two.
+            self.assertTrue(db.release_verification_slot("radarr-1080", slot3, token3))
+            replacement = db.claim_verification_slot(
+                "radarr-1080", "9" * 40, "new-run",
+            )
+            self.assertIsInstance(replacement, tuple)
+            self.assertEqual(db.verification_slot_counts("radarr-1080"), (2, 0))
+            db.close()
+
     def test_profile_toml_max_in_flight_values_are_independent(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
