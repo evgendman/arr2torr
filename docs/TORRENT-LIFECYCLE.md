@@ -1,6 +1,6 @@
 # Torrent lifecycle and state transitions
 
-**Installed runtime:** torr-arr-importer v1.5.0 is installed on MINI-Ubuntu (2026-12-12). The source matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`. Automated tests and supported-version CI passed; the live Radarr-1080 quota sweep 1→2→3→4→2 confirmed dynamic slot caps, queue/resume and graceful shutdown. Final quota-3 settings for all four profiles and timer activation remain pending.
+**Installed runtime:** torr-arr-importer v1.5.0 is installed on MINI-Ubuntu (2026-12-12). The source matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`. Automated tests and supported-version CI passed; the live Radarr-1080 quota sweep 1→2→3→4→2 confirmed dynamic slot caps, queue/resume and graceful shutdown. All four production profiles now use `max_in_flight = 3` and all four systemd timers are active. A verified rollback snapshot was created; its SQLite backup passed `integrity_check` and all six checksums passed.
 **Queue/state model:** v1.5.0 independent per-hash workers with owner-partitioned per-profile slots.
 **TorrServer behavior examined:** MatriX.145.
 
@@ -72,7 +72,7 @@ The API key, protected `link`, all other query parameters and the infohash are p
 
 ### 4.2 Five-slot sliding verification window
 
-Each importer instance may have at most five hashes in active unresolved work. The same window handles eligible existing pending hashes and new candidates; pending work due for observation is prioritized. The cap is per instance, not global. With four concurrent profiles, the theoretical aggregate is 20 active hashes; shared SQLite claims prevent two instances from processing the same hash concurrently.
+In v1.4.x, each importer instance used a five-slot sliding window for active unresolved work. This describes the previous scheduler, not the current v1.5.0 worker model. From v1.5.0 onward the effective cap is the profile's own configured `max_in_flight` and slots are owned per profile.
 
 When a hash is confirmed, becomes terminal or is deferred, its slot is released immediately and the next eligible hash can enter. The importer does not construct an unbounded verification queue and then process it serially.
 
@@ -180,4 +180,4 @@ This section describes the installed v1.5.0 slot/worker model.
 - After valid FileStats are committed atomically with the import and pending-row changes, the worker releases its slot and sends `action=drop`. The durable drop retry is independent of worker-slot occupancy.
 - Graceful shutdown stops candidate production and joins workers after safe deferral. Hard-kill recovery is restricted to the same profile after it acquires its ProcessLock.
 
-Use the v1.5.0 slot/worker model for operational diagnostics. The final per-profile quota configuration and systemd timer activation are separate rollout gates; see the [Roadmap](../ROADMAP.md).
+Use the v1.5.0 slot/worker model for operational diagnostics. On MINI-Ubuntu, all four profiles are configured with quota 3 and all four timers are active; the [Roadmap](../ROADMAP.md) records the deployment and validation evidence.
