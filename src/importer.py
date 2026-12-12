@@ -1165,12 +1165,24 @@ class StateDB:
                     files_json = excluded.files_json,
                     files_sha256 = excluded.files_sha256,
                     captured_at = excluded.captured_at,
-                    cache_drop_status = 'pending',
-                    cache_drop_attempt_count = 0,
-                    cache_drop_started_at = NULL,
-                    cache_drop_last_attempt_at = NULL,
-                    cache_drop_next_retry_at = NULL,
-                    cache_drop_last_error = NULL,
+                    cache_drop_status = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN 'in_progress' ELSE 'pending' END,
+                    cache_drop_attempt_count = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_attempt_count ELSE 0 END,
+                    cache_drop_started_at = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_started_at ELSE NULL END,
+                    cache_drop_last_attempt_at = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_last_attempt_at ELSE NULL END,
+                    cache_drop_next_retry_at = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_next_retry_at ELSE NULL END,
+                    cache_drop_last_error = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_last_error ELSE NULL END,
                     cache_dropped_at = NULL
                 """,
                 (

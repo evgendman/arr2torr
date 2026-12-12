@@ -322,6 +322,59 @@ class FileStatsPersistenceTests(unittest.TestCase):
             )
             migrated.close()
 
+    def test_new_verification_does_not_steal_an_in_progress_drop_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            grab = self.make_pending(db)
+            db.confirm_pending(HASH1, ready_record(HASH1))
+            self.assertTrue(db.claim_cache_drop(HASH1))
+
+            # An explicit rebuild/re-verification may update the immutable
+            # inventory while another profile is completing the current drop.
+            self.assertTrue(db.claim_pending(
+                grab, "radarr-1080", {}, 120, allow_known=True,
+            ))
+            db.confirm_pending(HASH1, ready_record(HASH1))
+
+            row = db.conn.execute(
+                "SELECT cache_drop_status, cache_drop_attempt_count "
+                "FROM torrent_file_stats WHERE hash = ?", (HASH1,)
+            ).fetchone()
+            self.assertEqual(row["cache_drop_status"], "in_progress")
+            self.assertEqual(row["cache_drop_attempt_count"], 1)
+            self.assertFalse(db.claim_cache_drop(HASH1))
+            db.complete_cache_drop(HASH1)
+            self.assertEqual(
+                db.conn.execute(
+                    "SELECT cache_drop_status FROM torrent_file_stats WHERE hash = ?",
+                    (HASH1,),
+                ).fetchone()[0],
+                "dropped",
+            )
+            db.close()
+
+    def test_reverification_rearms_a_previously_dropped_cache_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            grab = self.make_pending(db)
+            db.confirm_pending(HASH1, ready_record(HASH1))
+            self.assertTrue(db.claim_cache_drop(HASH1))
+            db.complete_cache_drop(HASH1)
+
+            self.assertTrue(db.claim_pending(
+                grab, "radarr-1080", {}, 120, allow_known=True,
+            ))
+            db.confirm_pending(HASH1, ready_record(HASH1))
+            row = db.conn.execute(
+                "SELECT cache_drop_status, cache_drop_attempt_count, cache_dropped_at "
+                "FROM torrent_file_stats WHERE hash = ?", (HASH1,)
+            ).fetchone()
+            self.assertEqual(row["cache_drop_status"], "pending")
+            self.assertEqual(row["cache_drop_attempt_count"], 0)
+            self.assertIsNone(row["cache_dropped_at"])
+            db.close()
+
+
     def test_cache_drop_claim_is_exclusive_and_success_is_terminal(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = importer.StateDB(str(Path(tmp) / "state.db"))

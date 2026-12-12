@@ -17,7 +17,7 @@ v1.4.4 retains the exact validated file inventory in arr2torr's own shared SQLit
 - Preserve the original FileStats array order. This matters because Kodi/Elementum's `oindex` uses the source FileStats order.
 - Commit the FileStats row, successful `imports` history and pending-row deletion in one SQLite transaction.
 - Send `POST /torrents { "action": "drop", "hash": ... }` only after that transaction commits. The operation is unconditional for each newly verified FileStats result.
-- Treat a failed/ambiguous drop as retryable. Each profile invocation processes at most five due/stale drops; retries are delayed five minutes. A 15-minute in-progress lease permits recovery after process interruption and prevents concurrent profiles from sending the same drop.
+- Treat a failed/ambiguous drop as retryable. Each profile invocation processes at most five due/stale drops; retries are delayed five minutes. A 15-minute in-progress lease permits recovery after process interruption and prevents concurrent profiles from sending the same drop. Re-verification preserves an already active lease, rather than stealing it.
 - Keep `action=drop` distinct from `action=rem`: the TorrServer database membership record is retained.
 - Do not backfill existing `imports` rows. Migration does not call TorrServer, enumerate its inventory, or reactivate any hash.
 - Keep all v1.4.3 add/verification semantics and profile configs unchanged.
@@ -29,7 +29,7 @@ The new table is intentionally independent from the import-history table. A futu
 ### Validation completed locally
 
 - [x] Python compilation.
-- [x] 86 unit tests on Python 3.14.
+- [x] 89 unit tests on Python 3.14.
 - [x] Additive migration test preserving old imports and pending rows.
 - [x] Ordered FileStats persistence and checksum test.
 - [x] Exact-hash and unsafe-path rejection tests.
