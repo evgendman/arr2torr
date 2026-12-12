@@ -1,6 +1,6 @@
 # Changelog
 
-## torr-arr-importer v1.5.0 — independent FileStats workers with per-profile slot quotas (implemented and live-validated; publication pending)
+## torr-arr-importer v1.5.0 — independent FileStats workers with per-profile slot quotas (installed and timers active; GitHub publication pending)
 
 - Start from the deployed v1.4.4 source commit and preserve its FileStats persistence, exact-hash validation, durable cache-drop retries, Arr blocklist and notification behavior.
 - Replace the shared in-run polling carousel with independent per-hash FileStats workers so slow preparation of a later candidate does not block earlier workers.
@@ -11,7 +11,7 @@
 - **Local validation:** Python 3.14.4 compilation passed; 105 unit tests and 15 subtests pass. Ten concurrency/capacity/shutdown/drop/worker-finalization tests passed 10 consecutive rounds (100/100).
 - **CI:** GitHub Actions run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on Python 3.11, 3.12 and 3.14 (compile, tests and version check).
 - **Live validation:** the v1.5.0 source from PR #11 was installed on MINI-Ubuntu and exercised against the production state DB and TorrServer. Radarr-1080 passed the live quota sweep 1 → 2 → 3 → 4 → 2. At quota 4 the log showed `active=4 configured=4` and a queued candidate with `get-add=not-sent`; summary `submitted=13 added=9 failed=0 pending=1391`. At the final quota 2, the importer demonstrated queue/resume behavior and a graceful SIGTERM shutdown; summary `submitted=25 added=14 failed=0 pending=1396`, with the deferred worker releasing its slot and process exit status 0. The test intentionally ended before the historical backlog drained. The other three profiles were not included in the live sweep.
-- **Rollout status:** the requested final `max_in_flight = 3` setting in all four production TOMLs, fresh backup verification and activation of all four timers remain pending. The last systemd inspection showed all four timers `enabled` but `inactive`. No tag or GitHub Release has been published yet.
+- **Final deployment (2026-12-12):** all four production TOMLs now have `max_in_flight = 3`; all four `torr-arr-importer@*.timer` units are `active`. The verified rollback snapshot is `/var/backups/torr-arr-importer/pre-final-v1.5.0-quota3-20261212T225753+0500`; its SQLite online backup passed `PRAGMA integrity_check`, and all six SHA-256 checks passed. Installed executable SHA-256: `12af852274578d1bf3598ec5091eea4bc71ccb1269a5dfeaad6da8cd2a07ee22`. First runs for Radarr-4K, Sonarr-1080 and Sonarr-4K completed with exit 0; Radarr-1080 was still processing backlog when inspected and had four newly confirmed FileStats/cache-drop completions. PR #11 is merged into `main` as `02d026a8a425652dd61d47742b5a2502c25f6a58`. The GitHub tag and Release remain unpublished.
 
 ## torr-arr-importer v1.4.4 — persist FileStats and release TorrServer runtime cache (installed and isolated-live-validated; 2026-12-12)
 
