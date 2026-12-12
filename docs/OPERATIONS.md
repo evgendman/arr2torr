@@ -1,6 +1,8 @@
 # Operations and troubleshooting
 
-## Understand the v1.4.4 FileStats and cache-release cycle
+**Runtime note (2026-12-12):** MINI-Ubuntu runs v1.5.0. Each profile has its own `max_in_flight` quota and owner-partitioned verification slots. The controlled live quota sweep was performed on Radarr-1080 only. Final quota-3 settings for all four profiles and timer activation remain pending; the last inspection showed all four timers enabled but inactive.
+
+## Understand the v1.5.0 FileStats and cache-release cycle
 
 A normal cycle for one Radarr/Sonarr instance performs:
 
@@ -9,7 +11,7 @@ A normal cycle for one Radarr/Sonarr instance performs:
 3. Read the shared SQLite import and pending state. Confirmed imports and terminal failures are not blindly re-added.
 4. Prioritize eligible pending hashes owned by the instance, then admit new candidates into the sliding verification window.
 5. Check only exact infohashes with TorrServer `action=get`. Submit `action=add` only when absent and permitted by the bounded retry state.
-6. Keep no more than five hashes in active verification per instance. A completed, terminal or deferred item releases its slot immediately.
+6. Keep no more than the profile's configured `max_in_flight` hashes in active verification. A completed, terminal or deferred item releases its owned slot immediately.
 7. Poll unresolved hashes with exact-hash `action=get` until usable FileStats arrive, the hash's verification window expires, or a service error defers the work.
 8. On verification timeout, increment `verification_attempt_count` once for the window: attempts one and two move to `verification_retry_wait`; timeout three becomes terminal `failed`.
 9. On usable FileStats, atomically save the ordered file inventory and promote the hash into `imports`.
@@ -205,9 +207,9 @@ This service transfers the selected release and the safe metadata subset into To
 For the current field mapping and known gaps, see [Architecture](ARCHITECTURE.md) and [Roadmap](../ROADMAP.md).
 
 
-## v1.5.0 development candidate: worker and slot diagnostics (not yet deployed)
+## v1.5.0 worker and slot diagnostics
 
-The installed production executable remains v1.4.4. The following event names and slot table apply only after the v1.5.0 candidate has passed its release gates and has been explicitly deployed.
+The installed production executable is v1.5.0. The following event names and slot table describe the active code path. Timer activation is tracked separately in the [Roadmap](../ROADMAP.md).
 
 - `VERIFY_QUEUED`: an unresolved exact hash has been handed to its own worker.
 - `VERIFY_SLOT_QUOTA_FULL`: all usable slots owned by this profile are occupied or draining. The producer sends no initial GET/ADD for the waiting candidate and waits only for this profile's capacity.
