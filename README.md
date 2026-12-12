@@ -4,7 +4,7 @@
 
 arr2torr is the project and documentation home for **torr-arr-importer**, a polling service that transfers releases selected with **Grab** in Radarr or Sonarr directly to the TorrServer API. It is intended for a media workflow where the user wants to start streaming from TorrServer, then expose those streams to a media library through STRM files or another integration.
 
-**Production baseline (2026-12-12): torr-arr-importer v1.4.4 is installed on MINI-Ubuntu** at `/opt/torr-arr-importer/importer.py`; SHA-256 `b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3`. The pre-upgrade executable and SQLite backup were verified under `/var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500`. The isolated Radarr-1080 run persisted three FileStats snapshots and completed three cache drops; the post-run database check returned `integrity_check=ok` (imports=4472, pending_adds=1381, terminal_events=2, FileStats rows=3, dropped=3). All four importer timers remain stopped intentionally while the v1.5.0 scheduler redesign is prepared. v1.5.0 is a development candidate and has not been installed on production.
+**Production runtime (2026-12-12): torr-arr-importer v1.5.0 is installed on MINI-Ubuntu** at `/opt/torr-arr-importer/importer.py`; its Git blob matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`. The v1.5.0 scheduler passed local tests (105 tests plus 15 subtests; 100/100 repeated concurrency scenarios), GitHub Actions run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) on Python 3.11/3.12/3.14, and a live Radarr-1080 quota sweep 1→2→3→4→2. The live test confirmed per-profile capacity, queueing without initial GET/ADD when full, resumption after release, quota draining and graceful shutdown. **Final rollout is still in progress:** setting all four production quotas to 3, verifying the fresh rollback snapshot and activating all four systemd timers have not yet been confirmed. At the last systemd inspection the four timers were `enabled` but `inactive`; no importer service was running.
 
 ## Why this exists
 
@@ -64,7 +64,7 @@ With the usual five-minute timer, a successfully grabbed release is normally tra
 - In v1.4.4, persists the validated file inventory in a dedicated `torrent_file_stats` table in the shared SQLite database before issuing TorrServer `action=drop`; the TorrServer database record is retained.
 - Keeps drop attempts in a durable retry queue. A failed or interrupted drop is retried in a later importer run; only five due drops are retried per invocation.
 - Atomically claims new hashes in shared SQLite and checks only relevant exact hashes with TorrServer `action=get`; ordinary and rebuild processing do not call `action=list`.
-- The installed v1.4.4 uses a five-slot in-run verification window per profile. The unreleased v1.5.0 candidate replaces that scheduler with independent per-hash FileStats workers and a separate TOML `max_in_flight` quota for each profile. There is no global cap or cross-profile slot borrowing in v1.5.0.
+- v1.5.0 uses independent per-hash FileStats workers and a separate TOML `max_in_flight` quota for each profile. Shared SQLite `verification_slots` rows are owned by `(instance_id, slot_no)`; there is no global cap or cross-profile slot borrowing.
 - Gives each hash its own `verification_timeout_sec` deadline (default 120 seconds). The first two expired windows enter `verification_retry_wait`; the third becomes terminal `failed`. Read-only GET polls do not consume add attempts.
 - Defers service/network failures without charging torrent-failure counters and opens a per-run circuit breaker after three consecutive TorrServer API errors.
 - Recognizes long Prowlarr `/{indexer_id}/download` proxy URLs and shortens only the non-essential `file` query value to `t`, preserving the protected link and other parameters.
@@ -90,9 +90,9 @@ Only usable, non-empty `FileStats` for the exact hash can create a successful-im
 
 Existing `imports` rows are not backfilled and are not bulk-reactivated during migration. The new table is populated only when this version actually observes and validates FileStats. Confirmed hashes are not queried again during ordinary runs, preserving the safeguard against resurrecting torrents deliberately removed by the user. `--rebuild` remains the explicit operator-controlled exception.
 
-## v1.5.0 development candidate: independent workers and per-profile quotas
+## v1.5.0: independent workers and per-profile quotas
 
-The v1.5.0 candidate starts from the deployed v1.4.4 code and changes only the verification scheduler/slot ownership model:
+v1.5.0 starts from the v1.4.4 code and changes the verification scheduler/slot ownership model:
 
 - Each profile keeps its own TOML `max_in_flight` value. The shared SQLite `verification_slots` table uses composite key `(instance_id, slot_no)`; rows belong to one profile only.
 - There is no shared global pool, fixed global cap or cross-profile borrowing. The aggregate capacity is only the calculated sum of the four configured profile quotas.
@@ -101,7 +101,7 @@ The v1.5.0 candidate starts from the deployed v1.4.4 code and changes only the v
 - Per-profile quota increases create that profile's rows; decreases delete excess free rows and drain excess occupied rows. Only the owning profile recovers abandoned leases.
 - After valid FileStats are committed with the import state, the worker releases its verification slot and then sends `action=drop`. Durable drop retries are independent from verification capacity.
 
-**This is an unreleased development candidate, not the current production behavior.** The installed version remains v1.4.4, and all four production timers remain stopped while v1.5.0 is reviewed and tested.
+**This describes the installed v1.5.0 runtime.** The code and scheduler have passed automated and controlled live validation. The final configuration/activation step is still outstanding; do not assume the four timer units are currently active.
 
 ## Final-failure Apprise notifications (introduced in v1.3.2; retained in v1.4.3)
 
@@ -189,7 +189,7 @@ Eligible work for the current run is the union of due pending work and new candi
 
 A hash in **I** is excluded without querying TorrServer, preserving the deliberate-removal safeguard. A terminal `failed` row in **P** is historical state, not active queue work; it is not silently re-armed. A hash claimed by another instance is not claimed or added again. When a pending verification window expires, the hash is deferred for a later run of its owning instance.
 
-On the installed v1.4.4 runtime, only the hashes admitted into the current instance's five-slot sliding window are queried through exact-hash TorrServer `action=get`. In the unreleased v1.5.0 candidate, the same eligibility rules are processed by independent per-hash workers, each admitted under its profile's own `max_in_flight` quota. `action=add` is sent only when the exact hash is absent and the persisted retry policy permits another submission. No complete TorrServer list is fetched.
+On the installed v1.5.0 runtime, only hashes admitted under the current profile's own `max_in_flight` quota are queried through exact-hash TorrServer `action=get`; each admitted hash is handled by an independent worker. `action=add` is sent only when the exact hash is absent and the persisted retry policy permits another submission. No complete TorrServer list is fetched.
 
 For an intentional historical resynchronization, `--rebuild` ignores **I** for that execution but still uses exact-hash checks and shared pending claims. It does not erase SQLite state or remove the deliberate-removal memory for other hashes.
 
@@ -234,13 +234,13 @@ The current stored data subset includes source instance name, media type, target
 
 ## Current runtime and publication status
 
-**Installed runtime (2026-12-12): torr-arr-importer v1.4.4** is installed on MINI-Ubuntu at `/opt/torr-arr-importer/importer.py`; SHA-256 `b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3`. The pre-upgrade executable and SQLite backup were verified under `/var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500`.
+**Installed runtime (2026-12-12): torr-arr-importer v1.5.0** is installed on MINI-Ubuntu at `/opt/torr-arr-importer/importer.py`; its Git blob matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`.
 
-**v1.4.4 isolated production validation (2026-12-12):** the Radarr-1080 run confirmed three hashes, persisted three FileStats snapshots and completed three TorrServer cache drops. The post-run SQLite check returned `integrity_check=ok` (imports=4472, pending_adds=1381, terminal_events=2, FileStats rows=3, drop status dropped=3). All four systemd timers remain stopped intentionally while the v1.5.0 scheduler redesign is prepared.
+**v1.5.0 live scheduler validation (2026-12-12):** Radarr-1080 passed the live quota sweep 1→2→3→4→2. At quota 4, `active=4 configured=4` and `VERIFY_SLOT_QUOTA_FULL ... get-add=not-sent queued=true` were observed; at quota 2, queue/resume and graceful SIGTERM shutdown were confirmed. The other three profiles were not part of this live sweep. The final all-profile quota-3 and timer activation step remains pending.
 
 **Latest published stable release:** v1.4.3. Its tag-specific GitHub Actions [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed on Python 3.11, 3.12 and 3.14 (77 tests, compile and exact tag/version check). The annotated [`v1.4.3` tag](https://github.com/evgendman/arr2torr/releases/tag/v1.4.3) points to release commit `759ca9cb18ca35a2a25da2719fb7484f7128457a`; PR #8 was merged into `main` on 2026-12-10. v1.4.4 is installed and isolated-live-validated, but has not been separately tagged or published as a GitHub Release.
 
-**v1.5.0 development candidate:** the clean local branch `feature/v1.5.0-approved-per-profile-slots` starts directly from v1.4.4 commit `67c5655980411ae9acc9f341ee99026f35525321`. It implements the approved per-profile slot architecture and passes 105 unit tests plus 15 subtests on Python 3.14.4; ten concurrency/capacity/shutdown/drop/worker-finalization scenarios passed ten rounds (100/100). GitHub Actions run [#207](https://github.com/evgendman/arr2torr/actions/runs/48985028637) passed on Python 3.11/3.12/3.14 (compile, tests and version check); the final source review and deployment gates remain pending. v1.5.0 has not been installed on production, tagged or released.
+**v1.5.0 publication status:** PR #11 contains the installed and live-validated source; CI run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on Python 3.11/3.12/3.14. GitHub tag and Release publication remain pending.
 
 **Historical v1.4.3 production checkpoint (2026-12-10):** Radarr-1080 completed with `submitted=1 added=344 failed=0`; Radarr-4K, Sonarr-1080 and Sonarr-4K each completed with `submitted=0 added=0 failed=0`. The then-current shared SQLite check returned `integrity_check=ok`, imports=3746, pending_adds=1148 (all terminal `failed` rows), terminal_events=2 and no active `pending` rows. All four timers were enabled and had future scheduled executions at that historical checkpoint; they were stopped intentionally after the v1.4.4 isolated validation on 2026-12-12.
 
