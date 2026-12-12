@@ -1,6 +1,6 @@
 # Architecture and state model
 
-This document records the installed v1.4.4 state model and the separate v1.5.0 development candidate. The MINI-Ubuntu production baseline is v1.4.4, installed 2026-12-12; source SHA-256 `b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3`. The pre-upgrade executable and SQLite backup were verified. The isolated Radarr-1080 validation stored three FileStats snapshots and completed three cache drops; SQLite integrity was `ok`. All four production timers remain stopped intentionally during v1.5.0 work. The v1.4.3 deployment record below is historical.
+This document records the installed v1.5.0 state model. The MINI-Ubuntu production executable is v1.5.0, installed 2026-12-12; its Git blob matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`. Automated validation passed (105 tests plus 15 subtests; 100/100 repeated concurrency scenarios) and GitHub Actions run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on Python 3.11/3.12/3.14. A live Radarr-1080 quota sweep 1→2→3→4→2 validated dynamic slot ownership, capacity enforcement and graceful shutdown. The other three profiles were not included in the live sweep. Final quota-3 configuration and timer activation remain pending; last inspection showed timers enabled but inactive. The v1.4.3/v1.4.4 deployment records below are historical.
 
 ## 1. Source of truth
 
@@ -233,9 +233,9 @@ Apprise delivery is at-least-once. If a request times out after Apprise has alre
 
 The importer is responsible for moving a selected release and its identity data. A downstream STRM/NFO builder is responsible for turning TorrServer's inventory into media-library paths and files.
 
-## 12. v1.5.0 development candidate: per-profile workers and slot ownership
+## 12. v1.5.0: per-profile workers and slot ownership
 
-This section specifies the unreleased scheduler candidate. It does not describe the currently installed v1.4.4 runtime.
+This section describes the installed v1.5.0 scheduler runtime.
 
 Each TOML profile provides its own `max_in_flight` quota. The shared `verification_slots` table is partitioned by owner and keyed by `(instance_id, slot_no)`. The quota of one profile does not influence another profile's slots. There is no global concurrency cap; the total configured capacity is a derived sum only.
 
