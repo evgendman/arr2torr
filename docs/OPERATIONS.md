@@ -1,6 +1,6 @@
 # Operations and troubleshooting
 
-**Runtime note (2026-12-12):** MINI-Ubuntu runs v1.5.0. Each profile has its own `max_in_flight` quota and owner-partitioned verification slots. The controlled live quota sweep was performed on Radarr-1080 only. Final quota-3 settings for all four profiles and timer activation remain pending; the last inspection showed all four timers enabled but inactive.
+**Runtime note (2026-12-12):** MINI-Ubuntu runs v1.5.0. All four profiles have `max_in_flight = 3`, and all four systemd timers are active. The verified rollback snapshot is `/var/backups/torr-arr-importer/pre-final-v1.5.0-quota3-20261212T225753+0500`. The controlled live quota sweep was performed on Radarr-1080 only; see the [Roadmap](../ROADMAP.md) for per-profile first-run results and backup checksums.
 
 ## Understand the v1.5.0 FileStats and cache-release cycle
 
