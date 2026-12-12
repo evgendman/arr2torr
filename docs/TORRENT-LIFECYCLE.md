@@ -1,10 +1,10 @@
 # Torrent lifecycle and state transitions
 
-**Release candidate:** torr-arr-importer v1.4.4 adds FileStats persistence and post-commit cache drop. The MINI-Ubuntu production deployment remains v1.4.3 until backups are verified.
-**Queue/state model:** v1.4.2 bounded verification window, retained in v1.4.4.
+**Installed runtime:** torr-arr-importer v1.5.0 is installed on MINI-Ubuntu (2026-12-12). The source matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`. Automated tests and supported-version CI passed; the live Radarr-1080 quota sweep 1→2→3→4→2 confirmed dynamic slot caps, queue/resume and graceful shutdown. Final quota-3 settings for all four profiles and timer activation remain pending.
+**Queue/state model:** v1.5.0 independent per-hash workers with owner-partitioned per-profile slots.
 **TorrServer behavior examined:** MatriX.145.
 
-This document describes the v1.4.4 candidate lifecycle. The deployment gate and the v1.4.3 production baseline are recorded in [ROADMAP.md](../ROADMAP.md).
+Sections 1–7 describe the lifecycle and durable state transitions retained in v1.5.0. The v1.5.0 section below records its independent-worker scheduler. Detailed chronology is recorded in [ROADMAP.md](../ROADMAP.md).
 
 ## 1. What counts as success
 
@@ -162,6 +162,22 @@ The migration creates the table in place and never backfills old `imports` rows.
 
 ## 7. Production validation and scope boundaries
 
-The v1.4.3 production baseline and the v1.4.4 pre-deployment gate are documented in [ROADMAP.md](../ROADMAP.md). On 2026-12-10 the final shared SQLite check returned `integrity_check=ok`; imports=3746; pending_adds=1148 (all terminal `failed` rows); terminal_events=2; there were no active `pending` rows. All four systemd timers were enabled and had future scheduled executions.
+The 2026-12-12 v1.4.4 production installation and isolated run are documented in [ROADMAP.md](../ROADMAP.md). The latest isolated check returned `integrity_check=ok`, imports=4472, pending_adds=1381, terminal_events=2, three FileStats rows and three completed cache drops. All four importer timers were left stopped intentionally. The 2026-12-10 v1.4.3 production counts above in the roadmap are historical, not the current database state.
 
 The 2026-12-10 functional validation confirms the importer-to-TorrServer hand-off and usable FileStats. That batch did not re-test downstream torr2strm file generation, Jellyfin ingestion or playback; the existing end-to-end chain was separately exercised on 2026-10-21. Repeating downstream playback for each importer release is not a publication gate.
+
+
+## 8. v1.5.0: per-profile FileStats workers
+
+This section describes the installed v1.5.0 slot/worker model.
+
+- Each Radarr/Sonarr profile has an independent TOML `max_in_flight` quota.
+- Shared SQLite slot rows use the composite primary key `(instance_id, slot_no)`. The owner may only manage its own rows.
+- There is no global pool, global cap or borrowing. Total capacity is the derived sum of the per-profile quotas only.
+- A slot is reserved from the current profile before the initial exact-hash GET/possible ADD. If no own slot is available, no GET/ADD is issued for the candidate until an own slot is released.
+- Candidate preparation and FileStats worker polling are independent. Every worker owns its SQLite connection and TorrServer HTTP client and polls one exact hash sequentially.
+- Quota decreases delete excess free rows and mark occupied excess rows draining. They are deleted after worker release; an owner-only restart recovery removes abandoned draining rows.
+- After valid FileStats are committed atomically with the import and pending-row changes, the worker releases its slot and sends `action=drop`. The durable drop retry is independent of worker-slot occupancy.
+- Graceful shutdown stops candidate production and joins workers after safe deferral. Hard-kill recovery is restricted to the same profile after it acquires its ProcessLock.
+
+Use the v1.5.0 slot/worker model for operational diagnostics. The final per-profile quota configuration and systemd timer activation are separate rollout gates; see the [Roadmap](../ROADMAP.md).
