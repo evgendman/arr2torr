@@ -208,6 +208,270 @@ class VerificationEvidenceTests(unittest.TestCase):
                     importer.verification_evidence({"hash": HASH1, "file_stats": stats})
                 )
 
+class FileStatsPersistenceTests(unittest.TestCase):
+    def make_pending(self, db, torrent_hash=HASH1):
+        grab = make_grab(torrent_hash)
+        self.assertTrue(db.claim_pending(grab, "radarr-1080", {}, 120))
+        return grab
+
+    def test_confirmation_stores_ordered_filestats_and_drop_state_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            self.make_pending(db)
+            record = ready_record(HASH1)
+            record["file_stats"] = [
+                {"id": 8, "path": "Season 1/Episode 2.mkv", "length": 2048},
+                {"id": 3, "path": "Season 1/Episode 1.mkv", "length": 1024},
+            ]
+
+            confirmed = db.confirm_pending(HASH1, record)
+            self.assertIsNotNone(confirmed)
+            self.assertIn(HASH1, db.all_hashes())
+            self.assertEqual(db.pending_rows(), [])
+
+            stored = db.conn.execute(
+                "SELECT * FROM torrent_file_stats WHERE hash = ?", (HASH1,)
+            ).fetchone()
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored["schema_version"], importer.FILE_STATS_SCHEMA_VERSION)
+            files = json.loads(stored["files_json"])
+            self.assertEqual(files, [
+                {"id": 8, "path": "Season 1/Episode 2.mkv", "length": 2048},
+                {"id": 3, "path": "Season 1/Episode 1.mkv", "length": 1024},
+            ])
+            self.assertEqual(
+                stored["files_sha256"],
+                importer.hashlib.sha256(stored["files_json"].encode("utf-8")).hexdigest(),
+            )
+            self.assertEqual(stored["cache_drop_status"], "pending")
+            db.close()
+
+    def test_sqlite_commit_failure_rolls_back_file_stats_and_never_drops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            db = importer.StateDB(cfg.state_db)
+            self.make_pending(db)
+            db.conn.execute(
+                """
+                CREATE TRIGGER reject_import_insert
+                BEFORE INSERT ON imports
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated SQLite write failure');
+                END;
+                """
+            )
+            db.conn.commit()
+            ts = mock.Mock()
+
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "simulated SQLite write failure"):
+                importer.confirm_verified_pending(
+                    cfg, ts, db, HASH1, ready_record(HASH1),
+                )
+
+            self.assertNotIn(HASH1, db.all_hashes())
+            self.assertEqual(db.pending_rows()[0]["hash"], HASH1)
+            self.assertEqual(
+                db.conn.execute("SELECT COUNT(*) FROM torrent_file_stats").fetchone()[0],
+                0,
+            )
+            ts.request_json.assert_not_called()
+            db.close()
+
+    def test_invalid_or_wrong_hash_filestats_leave_pending_row_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            self.make_pending(db)
+            bad = ready_record(HASH1)
+            bad["hash"] = HASH2
+
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                db.confirm_pending(HASH1, bad)
+
+            unsafe = ready_record(HASH1)
+            unsafe["file_stats"] = [{"id": 1, "path": "../outside.mkv", "length": 100}]
+            with self.assertRaisesRegex(ValueError, "not usable"):
+                db.confirm_pending(HASH1, unsafe)
+
+            self.assertNotIn(HASH1, db.all_hashes())
+            self.assertEqual(db.pending_rows()[0]["hash"], HASH1)
+            self.assertEqual(
+                db.conn.execute("SELECT COUNT(*) FROM torrent_file_stats").fetchone()[0],
+                0,
+            )
+            db.close()
+
+    def test_v143_database_gets_additive_filestats_table_without_rewriting_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "state.db")
+            db = importer.StateDB(db_path)
+            imported = make_grab(HASH2, 22, "Legacy Imported Movie")
+            pending = make_grab(HASH1, 21, "Legacy Pending Movie")
+            db.add(imported, "sonarr-1080", {"tmdbId": 654})
+            db.claim_pending(pending, "radarr-1080", {"tmdbId": 321}, 120)
+            db.conn.execute("DROP TABLE torrent_file_stats")
+            db.conn.commit()
+            db.close()
+
+            migrated = importer.StateDB(db_path)
+            self.assertEqual(migrated.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(migrated.all_hashes(), {HASH2})
+            self.assertEqual(migrated.pending_rows()[0]["hash"], HASH1)
+            self.assertEqual(
+                migrated.conn.execute("SELECT COUNT(*) FROM torrent_file_stats").fetchone()[0],
+                0,
+            )
+            migrated.close()
+
+    def test_cache_drop_claim_is_exclusive_and_success_is_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            self.make_pending(db)
+            db.confirm_pending(HASH1, ready_record(HASH1))
+
+            self.assertTrue(db.claim_cache_drop(HASH1))
+            self.assertFalse(db.claim_cache_drop(HASH1))
+            db.complete_cache_drop(HASH1)
+            self.assertFalse(db.claim_cache_drop(HASH1))
+            self.assertEqual(db.pending_cache_drop_hashes(), [])
+            row = db.conn.execute(
+                "SELECT cache_drop_status, cache_drop_attempt_count, cache_dropped_at "
+                "FROM torrent_file_stats WHERE hash = ?", (HASH1,)
+            ).fetchone()
+            self.assertEqual(row["cache_drop_status"], "dropped")
+            self.assertEqual(row["cache_drop_attempt_count"], 1)
+            self.assertIsNotNone(row["cache_dropped_at"])
+            db.close()
+
+    def test_failed_drop_is_deferred_then_can_be_reclaimed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            self.make_pending(db)
+            db.confirm_pending(HASH1, ready_record(HASH1))
+            self.assertTrue(db.claim_cache_drop(HASH1))
+            db.defer_cache_drop(HASH1, "simulated timeout")
+            self.assertEqual(db.pending_cache_drop_hashes(), [])
+
+            db.conn.execute(
+                "UPDATE torrent_file_stats SET cache_drop_next_retry_at = ? WHERE hash = ?",
+                (importer.iso_now(), HASH1),
+            )
+            db.conn.commit()
+            self.assertEqual(db.pending_cache_drop_hashes(), [HASH1])
+            self.assertTrue(db.claim_cache_drop(HASH1))
+            db.close()
+
+    def test_drop_request_is_sent_only_after_file_stats_are_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "state.db")
+            cfg = make_config(Path(tmp))
+            db = importer.StateDB(db_path)
+            self.make_pending(db)
+            ts = mock.Mock()
+
+            def request(*args, **kwargs):
+                check = sqlite3.connect(db_path)
+                try:
+                    row = check.execute(
+                        "SELECT files_json, cache_drop_status FROM torrent_file_stats WHERE hash = ?",
+                        (HASH1,),
+                    ).fetchone()
+                    pending = check.execute(
+                        "SELECT COUNT(*) FROM pending_adds WHERE hash = ?", (HASH1,)
+                    ).fetchone()[0]
+                finally:
+                    check.close()
+                self.assertIsNotNone(row)
+                self.assertEqual(json.loads(row[0])[0]["path"], "Example.mkv")
+                self.assertEqual(row[1], "in_progress")
+                self.assertEqual(pending, 0)
+                self.assertEqual(kwargs["payload"], {"action": "drop", "hash": HASH1})
+                self.assertEqual(kwargs["retry_count"], 0)
+                return None
+
+            ts.request_json.side_effect = request
+            completed = importer.confirm_verified_pending(
+                cfg, ts, db, HASH1, ready_record(HASH1),
+            )
+            self.assertIsNotNone(completed)
+            ts.request_json.assert_called_once()
+            state = db.conn.execute(
+                "SELECT cache_drop_status FROM torrent_file_stats WHERE hash = ?", (HASH1,)
+            ).fetchone()[0]
+            self.assertEqual(state, "dropped")
+            db.close()
+
+    def test_drop_http_error_keeps_durable_retry_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            db = importer.StateDB(cfg.state_db)
+            self.make_pending(db)
+            db.confirm_pending(HASH1, ready_record(HASH1))
+            ts = mock.Mock()
+            ts.request_json.side_effect = importer.HttpStatusError(
+                503, "POST", "http://127.0.0.1:8092/torrents", "temporary",
+            )
+
+            self.assertFalse(importer.drop_torrent_cache(cfg, ts, db, HASH1))
+            row = db.conn.execute(
+                "SELECT cache_drop_status, cache_drop_last_error, cache_drop_next_retry_at "
+                "FROM torrent_file_stats WHERE hash = ?", (HASH1,)
+            ).fetchone()
+            self.assertEqual(row["cache_drop_status"], "pending")
+            self.assertIn("HTTP 503", row["cache_drop_last_error"])
+            self.assertIsNotNone(row["cache_drop_next_retry_at"])
+            db.close()
+
+
+    def test_pending_drop_queue_retries_the_action_on_a_later_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            db = importer.StateDB(cfg.state_db)
+            self.make_pending(db)
+            db.confirm_pending(HASH1, ready_record(HASH1))
+            self.assertTrue(db.claim_cache_drop(HASH1))
+            db.defer_cache_drop(HASH1, "initial timeout")
+            db.conn.execute(
+                "UPDATE torrent_file_stats SET cache_drop_next_retry_at = ? WHERE hash = ?",
+                (importer.iso_now(), HASH1),
+            )
+            db.conn.commit()
+
+            ts = mock.Mock()
+            ts.request_json.return_value = None
+            self.assertEqual(importer.process_pending_cache_drops(cfg, ts, db), 1)
+            ts.request_json.assert_called_once_with(
+                "POST", "http://127.0.0.1:8092/torrents",
+                payload={"action": "drop", "hash": HASH1}, retry_count=0,
+            )
+            self.assertEqual(
+                db.conn.execute(
+                    "SELECT cache_drop_status FROM torrent_file_stats WHERE hash = ?",
+                    (HASH1,),
+                ).fetchone()[0],
+                "dropped",
+            )
+            db.close()
+
+    def test_interrupted_in_progress_drop_becomes_claimable_after_stale_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = importer.StateDB(str(Path(tmp) / "state.db"))
+            self.make_pending(db)
+            db.confirm_pending(HASH1, ready_record(HASH1))
+            self.assertTrue(db.claim_cache_drop(HASH1))
+            stale = (
+                importer.datetime.now(importer.timezone.utc)
+                - importer.timedelta(seconds=importer.CACHE_DROP_STALE_SEC + 1)
+            ).isoformat()
+            db.conn.execute(
+                "UPDATE torrent_file_stats SET cache_drop_started_at = ? WHERE hash = ?",
+                (stale, HASH1),
+            )
+            db.conn.commit()
+            self.assertEqual(db.pending_cache_drop_hashes(), [HASH1])
+            self.assertTrue(db.claim_cache_drop(HASH1))
+            db.close()
+
+
 class PendingStateTests(unittest.TestCase):
     def test_three_file_stats_windows_fail_independently_of_add_attempts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -307,7 +571,7 @@ class PendingStateTests(unittest.TestCase):
             self.assertNotIn("downloadUrl", columns)
             self.assertNotIn("magnet:", repr(db.pending_rows()))
 
-            db.confirm_pending(HASH1)
+            db.confirm_pending(HASH1, ready_record(HASH1))
             self.assertIn(HASH1, db.all_hashes())
             self.assertEqual(db.pending_rows(), [])
             db.close()
@@ -368,6 +632,11 @@ class PendingStateTests(unittest.TestCase):
 
 
 class BatchVerificationTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(importer, "drop_torrent_cache", return_value=True)
+        self.drop_cache_mock = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def get_404(self, _cfg, _ts, torrent_hash):
         raise importer.HttpStatusError(
             404, "POST", "http://127.0.0.1:8092/torrents", f"not found: {torrent_hash}",
@@ -400,6 +669,8 @@ class BatchVerificationTests(unittest.TestCase):
             self.assertEqual(db.all_hashes(), {HASH1})
             self.assertEqual(db.pending_rows(), [])
             db.close()
+            self.assertEqual(self.drop_cache_mock.call_count, 1)
+            self.assertEqual(self.drop_cache_mock.call_args.args[-1], HASH1)
 
 
     def test_add_acknowledgement_is_polled_in_run_until_file_stats_appear(self):
@@ -469,6 +740,8 @@ class BatchVerificationTests(unittest.TestCase):
             self.assertEqual(db.all_hashes(), {HASH1})
             self.assertEqual(db.pending_rows(), [])
             db.close()
+            self.assertEqual(self.drop_cache_mock.call_count, 1)
+            self.assertEqual(self.drop_cache_mock.call_args.args[-1], HASH1)
 
 
     def test_present_incomplete_or_db_only_object_is_polled_until_its_own_timeout(self):
@@ -880,6 +1153,11 @@ class BatchVerificationTests(unittest.TestCase):
             self.assertEqual(db.all_hashes(), {HASH1, HASH2})
             self.assertEqual(db.pending_rows(), [])
             db.close()
+            self.assertEqual(self.drop_cache_mock.call_count, 2)
+            self.assertEqual(
+                {call.args[-1] for call in self.drop_cache_mock.call_args_list},
+                {HASH1, HASH2},
+            )
 
 
     def test_torrserver_circuit_breaker_stops_repeated_service_failures(self):

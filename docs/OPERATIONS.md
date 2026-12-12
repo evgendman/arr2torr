@@ -1,6 +1,6 @@
 # Operations and troubleshooting
 
-## Understand the current v1.4.3 cycle
+## Understand the v1.4.4 FileStats and cache-release cycle
 
 A normal cycle for one Radarr/Sonarr instance performs:
 
@@ -12,9 +12,11 @@ A normal cycle for one Radarr/Sonarr instance performs:
 6. Keep no more than five hashes in active verification per instance. A completed, terminal or deferred item releases its slot immediately.
 7. Poll unresolved hashes with exact-hash `action=get` until usable FileStats arrive, the hash's verification window expires, or a service error defers the work.
 8. On verification timeout, increment `verification_attempt_count` once for the window: attempts one and two move to `verification_retry_wait`; timeout three becomes terminal `failed`.
-9. `DONE` — reports submitted/added/failed counts, pending-row total and elapsed time. The pending-row total may include terminal `failed` history; inspect SQLite status by source to determine whether any active work remains.
+9. On usable FileStats, atomically save the ordered file inventory and promote the hash into `imports`.
+10. Only after SQLite commit, send TorrServer `action=drop`. If it fails, keep a durable retry marker.
+11. `DONE` — reports submitted/added/failed counts, pending-row total and elapsed time. The pending-row total may include terminal `failed` history; inspect SQLite status by source to determine whether any active work remains.
 
-Ordinary and rebuild processing do not request the full TorrServer inventory. An idle run with no eligible new hashes or due pending observations makes zero TorrServer requests. The five-item limit is per instance; up to four concurrent profiles may have 20 active hashes in aggregate.
+Ordinary and rebuild processing do not request the full TorrServer inventory. An idle run with no eligible new hashes, due pending observations or due cache-drop retries makes zero TorrServer requests. The five-item limit is per instance; up to four concurrent profiles may have 20 active hashes in aggregate.
 
 Useful log events:
 
@@ -28,9 +30,34 @@ Useful log events:
 
 For the long Prowlarr URL case, v1.4.3 normalizes recognized `/{indexer_id}/download` proxy URLs by changing only the non-essential `file` label to `t`; the API key and protected `link` value remain unchanged. The full Arr title is still passed separately to TorrServer.
 
+## v1.4.4 FileStats persistence and cache drop
+
+The `torrent_file_stats` table stores a verified inventory keyed by the exact lowercase infohash. It contains `schema_version`, `files_json`, `files_sha256`, `captured_at` and drop lifecycle columns. The file array order is significant and must not be sorted: consumers may use its zero-based position as Elementum `oindex`.
+
+The order of operations is strict:
+
+1. Validate FileStats for the exact expected hash.
+2. In one SQLite transaction, write the file list and checksum, insert the hash into `imports` and remove its row from `pending_adds`.
+3. After the transaction commits, send `action=drop`.
+4. Record the successful drop or preserve a retry marker.
+
+If validation or the SQLite transaction fails, arr2torr does not send `action=drop`. A failed or ambiguous drop is logged as `CACHE_DROP_FAILED`; later retries are logged as `CACHE_DROP_RETRIED`. Each importer run attempts at most five due/stale drop records. Retry delay is five minutes; an `in_progress` claim older than 15 minutes is considered interrupted and can be reclaimed.
+
+Useful events:
+- `CACHE_DROPPED`: SQLite data was committed and TorrServer acknowledged the `drop` request.
+- `CACHE_DROP_FAILED`: the request failed/was ambiguous; the hash remains queued for retry.
+- `CACHE_DROP_RETRIED`: a later run completed a deferred drop.
+- `CACHE_DROP_RETRY_FAILED`: a deferred request failed again.
+
+`action=drop` closes the active runtime object but retains TorrServer's saved database record. It is unconditional and can interrupt a stream currently using that object. A later request may reactivate the saved hash, but this does not guarantee seamless continuation of an already-open playback connection.
+
+The migration is additive. It does not backfill the old `imports` rows, scan TorrServer, re-add hashes or trigger any mass drop. Only FileStats that arr2torr actually observes and validates after v1.4.4 is installed are persisted. A future torr2strm reader may use this table; no torr2strm configuration change is part of this release.
+
+Before deployment, back up both `/opt/torr-arr-importer/importer.py` and `/var/lib/torr-arr-importer/state.db`; use SQLite's online backup API for the latter and verify `PRAGMA integrity_check` on the backup. Do not deploy until the two backup artifacts and their hashes have been checked.
+
 ## Implemented state model and deliberate-removal protection
 
-The v1.4.3 importer does not compare full Arr and TorrServer inventories. It uses:
+The v1.4.4 importer does not compare full Arr and TorrServer inventories. It uses:
 
 - **A** — unique usable Grabbed hashes in the configured Arr history;
 - **I** — hashes in the shared SQLite verified-import history;
@@ -46,7 +73,7 @@ Two distinct safeguards follow:
 
 A newly encountered hash that already exists in TorrServer with usable FileStats is recorded in I as an observed, ready item. Its FileStats are validated before that record is made.
 
-## In-run verification and retry behavior (v1.4.3)
+## In-run verification and retry behavior (retained from v1.4.3)
 
 The immediate `action=add` response is checked for usable FileStats. `ADDED` is logged only when the exact expected hash has a non-empty usable file list, positive unique IDs and unique safe relative paths. An HTTP acknowledgement, echoed hash or status string such as `Torrent added`, `Torrent getting info`, `Torrent working` or `Torrent in db` is never sufficient on its own.
 
