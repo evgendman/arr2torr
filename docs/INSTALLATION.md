@@ -2,7 +2,7 @@
 
 This guide covers initial setup, configuration and operational safeguards. The in-place upgrade procedure below is a historical record of the v1.3.4 FileStats-verification update performed on MINI-Ubuntu on 2026-10-29; it is not a current upgrade recipe and should not be rerun on that host. Adapt the four-instance examples to the actual addresses, ports and API keys in your installation.
 
-> **Current MINI-Ubuntu production baseline (2026-12-12):** v1.4.4 is installed at `/opt/torr-arr-importer/importer.py` (SHA-256 `b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3`). The pre-upgrade executable and SQLite backup were verified under `/var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500`. The isolated Radarr-1080 run confirmed three FileStats records and three cache drops; SQLite integrity was `ok`. All four importer timers remain stopped intentionally while v1.5.0 is prepared. This banner is informational, not an upgrade procedure.
+> **Current MINI-Ubuntu production runtime (2026-12-12):** v1.5.0 is installed at `/opt/torr-arr-importer/importer.py`; its Git blob matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`. The scheduler passed automated tests, Python 3.11/3.12/3.14 CI and a live Radarr-1080 quota sweep 1→2→3→4→2. Final configuration of `max_in_flight = 3` in all four profiles and activation of all four timers remain pending; last inspection showed timers enabled but inactive. This banner is informational, not an upgrade procedure.
 
 > **Historical deployment status (2026-10-29):** at that time `/opt/torr-arr-importer/importer.py --version` returned `1.3.5`; its `git hash-object` matched source blob `712d6f4a276602250a25c52c5f5ccf6b0af92667`. GitHub Actions [run #139](https://github.com/evgendman/arr2torr/actions/runs/40844001781) passed on Python 3.11 and 3.12 with 56 tests per version. Both Radarr's and Sonarr's terminal-failure blocklist paths had live log confirmation; see the [Roadmap](../ROADMAP.md) and [Operations](OPERATIONS.md).
 >
@@ -151,7 +151,7 @@ For other instances, use the matching config/*.toml.example file.
     resolve_download_url = true
     max_in_flight = 5
 
-- `max_in_flight` is a v1.5.0 candidate setting: it defines this profile's own concurrent FileStats-worker quota. The four profiles may use different values; there is no global limit and no cross-profile slot borrowing. The installed v1.4.4 production executable does not use this setting, so do not roll candidate TOML files into production before the v1.5.0 code is explicitly approved and deployed.
+- `max_in_flight` defines this profile's own concurrent FileStats-worker quota in the installed v1.5.0 runtime. The four profiles may use different values; there is no global limit and no cross-profile slot borrowing. The agreed MINI-Ubuntu rollout target is 3 for each of the four profiles.
 - arr_url is the base URL of this exact Radarr/Sonarr instance, without /api/v3.
 - arr_api_key is that Arr instance's API key, not the Prowlarr API key.
 - torrserver_url points to the receiving TorrServer.
