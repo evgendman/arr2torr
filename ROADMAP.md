@@ -42,6 +42,97 @@ The v1.4.4 candidate queue performs candidate startup synchronously and polls un
 
 A pending hash already accepted by TorrServer must continue receiving exact-hash GET observations at its configured poll interval even while the producer is intentionally blocked in a subsequent candidate's Arr metadata lookup or URL preparation. The test must prove that the earlier hash's usable FileStats are committed and its cache drop is sent before that subsequent producer operation is unblocked. This is the core acceptance test, not just a generic thread-count assertion.
 
+## v1.5.0 — independent FileStats workers with per-profile slot quotas
+
+**Status: architecture approved on 2026-12-12; this section is the binding implementation contract.** v1.5.0 is not released or deployed. The production baseline remains v1.4.4, and all four production timers remain intentionally stopped while the scheduler redesign is in progress. Do not treat the current draft implementation as accepted where it differs from this contract. In particular, a fixed global pool of five slots is explicitly rejected.
+
+### Problem and design objective
+
+The v1.4.4 candidate flow can perform slow Arr metadata lookup, Prowlarr URL resolution or TorrServer preparation for a later candidate while an already accepted hash is waiting for its next FileStats observation. Candidate production and per-hash FileStats polling must therefore be independent: work on a later candidate must not delay an active verification worker.
+
+### Binding configuration and slot-ownership contract
+
+- Every configured arr2torr profile has its own **max_in_flight** setting in that profile's TOML file. The value is independent for Radarr-1080, Radarr-4K, Sonarr-1080 and Sonarr-4K; profiles do not have to use equal values.
+- All profiles use the same SQLite **verification_slots** table, but each profile owns a separate set of rows. The stable primary key is the composite key **(instance_id, slot_no)**, not slot_no alone.
+- **instance_id** identifies the owning profile. Each row also records at least its status, torrent hash, unique claim token, run ID, lease start time and heartbeat time. A draining/retirement marker is used when a profile's configured quota is reduced.
+- A profile may reconcile, claim, heartbeat, release, recover or retire **only its own rows**. It must never occupy, borrow, resize, release or recover another profile's slots.
+- There is **no global slot pool and no global concurrency cap**. Total configured capacity is only the derived sum of the four profiles' configured quotas / corresponding owned slot rows. Do not add a global_limit setting or persisted global quota. Do not use the sum as a gate for any profile.
+- A hash may be actively verified only once across the shared database. Global duplicate-hash protection is allowed, but a foreign hash claim does not grant access to the other profile's slot and must not cause a GET or ADD for that duplicate.
+
+### Per-profile quota reconciliation
+
+- On startup/run, a profile reconciles the number of its own slot rows against its own max_in_flight value.
+- When the configured quota increases, insert free rows for that profile until its own target count is reached.
+- When the quota decreases, select excess rows deterministically (for example, highest slot_no first). Delete excess free rows immediately. Mark occupied excess rows as draining; do not assign them new work. Delete a draining row only after its current worker has completed and the row is free.
+- A quota change must not mutate any other profile's rows. Draining state must survive process restarts and must not be silently turned back into usable capacity.
+
+### Producer, reservation and worker rules
+
+- Keep candidate discovery/preparation in a producer that is independent of the verification workers. Slow media detail lookups, URL resolution, candidate preparation or ADD for a later item must not block workers already polling FileStats.
+- Before the first exact-hash TorrServer GET, or any ADD that may create an unresolved verification, reserve one free, non-draining slot owned by the current profile. A slot represents exactly one hash and one verification worker.
+- If the profile has no free owned slot, do not issue that candidate's initial GET or ADD. Leave it queued/unsubmitted for a later opportunity; do not borrow another profile's idle slot.
+- Each worker polls only its assigned exact hash. At most one FileStats GET for that hash may be in flight per worker. Different occupied slots may verify different hashes concurrently.
+- Give each worker its own SQLite connection and TorrServer HTTP client. Never share the producer's SQLite connection or a StateDB connection across threads. Slot claim/heartbeat/release operations must be short atomic transactions using safe SQLite concurrency settings (WAL and busy timeout).
+- The per-profile process lock prevents two processes for the same profile from managing the same slot set at once. A slow operation for a later candidate must not delay worker polling or worker result handling.
+
+### Success, slot release and cache-drop lifecycle
+
+- Accept success only for valid, non-empty FileStats belonging to the expected exact infohash.
+- In one SQLite transaction, persist the FileStats record, create/update the successful imports history and remove the corresponding pending row.
+- The verification slot is released after that transaction commits. The subsequent TorrServer action=drop request is not part of FileStats verification capacity and must not keep a verification slot occupied while the HTTP request or a retry is pending.
+- Send action=drop only after the FileStats/import transaction commits. Keep failed or ambiguous drops in the existing durable retry mechanism, independent from verification slots. A drop error must never retain a verification slot indefinitely.
+- A crash after the database commit but before the drop request must be recoverable from the durable drop state; it must not require re-verifying the hash or re-adding the torrent.
+- Keep action=drop distinct from action=rem: the TorrServer database membership record is retained.
+
+### Crash recovery and shutdown
+
+- Slot ownership is explicit: instance_id, slot_no, hash, claim token, run_id, lease start and heartbeat identify the worker's lease.
+- On startup, after acquiring its per-profile process lock, an instance may recover abandoned leases **only for its own profile**. It must never reclaim a lease belonging to another profile.
+- Use the process lock together with run/lease/heartbeat state so a live worker is not treated as abandoned. A stale timestamp alone must not permit stealing an active lease.
+- For an abandoned own-profile lease, reset the corresponding pending verification state (including verification_started_at where applicable) and release the owned slot without incrementing add or verification-attempt counters. The hash can then be safely reconsidered by that profile.
+- On graceful shutdown, stop candidate production, signal workers, let their current request finish or abort safely, and persist/defer their state before releasing their owned slots. A hard process kill is handled by owner-only recovery on the next start of that profile.
+
+### Existing state-machine behavior to preserve
+
+- Preserve the existing add-attempt limit, verification-window limit, separate verification counters, two-distinct-run 404 safeguard, deliberate-removal protection, service-wide circuit-breaker classification, terminal Arr handling and notification behavior.
+- Preserve v1.4.4 FileStats persistence and durable cache-drop retry semantics. The worker redesign must not weaken exact-hash validation, transaction ordering or retry durability.
+- Do not revive the rejected fixed global five-slot pool, do not remove per-profile max_in_flight, and do not introduce cross-profile slot borrowing or a leader/master process.
+
+### Required regression and acceptance tests
+
+- [ ] Schema test proves verification_slots has the composite primary key (instance_id, slot_no) and supports independent rows with the same slot_no for different profiles.
+- [ ] Each TOML profile parses and retains its own max_in_flight; different profile values are accepted. No global_limit is read or persisted.
+- [ ] Same-profile concurrent claims are atomic; one slot cannot be claimed twice and one hash cannot be actively claimed twice.
+- [ ] Cross-profile isolation: a profile cannot claim, resize, heartbeat, release or recover another profile's rows; idle foreign slots are never borrowed.
+- [ ] Quota increase inserts only the requesting profile's rows.
+- [ ] Quota decrease deletes excess free rows and drains occupied excess rows; draining rows are not reused and are removed after release, including across restart.
+- [ ] A duplicate hash already claimed by another profile is skipped without another GET/ADD and without taking a foreign slot.
+- [ ] When all own slots are occupied, a new candidate receives no initial GET or ADD and remains queued/unsubmitted.
+- [ ] A slow producer operation for a later candidate does not delay an existing worker's FileStats polling, DB commit or cache-drop dispatch.
+- [ ] Workers run independently; each worker has its own SQLite connection and TorrServer client; no SQLite connection crosses thread affinity.
+- [ ] Only one FileStats GET per worker/hash is in flight at a time.
+- [ ] Crash recovery is owner-only, does not reclaim a live lease, and does not charge an attempt; another profile's live or stale-looking lease remains untouched.
+- [ ] Graceful shutdown releases/defer own leases safely; hard-kill recovery works on the next start of that same profile.
+- [ ] FileStats + imports + pending deletion commit atomically; the slot is released after commit and before cache-drop HTTP completion.
+- [ ] Drop errors/retries never retain verification slots; crash between DB commit and drop is recovered from durable drop state.
+- [ ] Existing regression suite passes, including exact-hash validation and the v1.4.4 persistence/drop tests.
+- [ ] GitHub Actions passes the Python 3.11, 3.12 and 3.14 matrix, including compilation and exact version check.
+
+### Main end-to-end acceptance scenario
+
+Arrange for hash A to be accepted by TorrServer and handed to its verification worker. Then deliberately block the producer while it prepares a later candidate B (for example, in Arr metadata lookup or URL resolution). While B remains blocked, hash A must continue receiving FileStats GET observations at its configured poll interval. When FileStats for A becomes valid, the worker must durably commit FileStats/import state, release its own slot and dispatch action=drop without waiting for B. The test must prove those events happen before B is unblocked. Also verify that B receives no initial GET/ADD if all slots belonging to its profile are occupied.
+
+### Release and deployment gates
+
+- [ ] Complete code review against every binding requirement above; any mismatch blocks the release.
+- [ ] Run the full local test suite and repeat race-sensitive tests.
+- [ ] Pass the supported GitHub Actions Python matrix.
+- [ ] Audit README, CHANGELOG, Architecture, Installation, Operations, Torrent Lifecycle and every profile TOML for matching per-profile quota semantics.
+- [ ] Run git diff --check and inspect the final branch diff.
+- [ ] Create and verify pre-upgrade executable and transactionally consistent SQLite backups before any deployment.
+- [ ] Keep production timers stopped during isolated validation. No production rollout or timer activation until the implementation, tests, CI and backup gates are reviewed and explicitly approved.
+- [ ] Record the deployed artifact hash, backup verification, SQLite integrity and observed per-profile worker/slot/GET/FileStats/drop results only after an authorized deployment.
+
 ## v1.4.4 — FileStats persistence and unconditional TorrServer runtime-cache release
 
 **Status: implemented, backed up, deployed and live-tested on MINI-Ubuntu on 2026-12-12.** Installed v1.4.4 source SHA-256: b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3. The pre-upgrade executable and SQLite backup were verified under /var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500. The isolated radarr-1080 run added/confirmed three hashes, persisted three FileStats rows, and recorded three successful cache drops. Post-run database check: integrity_check=ok, imports=4472, pending_adds=1381, terminal_events=2, FileStats rows=3, drop status dropped=3. All four timers were left stopped intentionally pending scheduler redesign; v1.5.0 is not deployed.
