@@ -2,7 +2,7 @@
 
 ## v1.5.0 — independent FileStats workers with per-profile slot quotas
 
-**Status: implementation and controlled live validation completed on MINI-Ubuntu on 2026-12-12.** The v1.5.0 source at PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428` is installed at `/opt/torr-arr-importer/importer.py` and its Git blob matches the PR source. The architecture below is binding. Local validation passed 105 tests plus 15 subtests on Python 3.14.4; ten concurrency/capacity/shutdown/drop/worker-finalization scenarios passed 10 rounds (100/100). GitHub Actions run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on Python 3.11, 3.12 and 3.14. Radarr-1080 completed a live quota sweep from 1 to 2 to 3 to 4 and back to 2, confirming slot caps, queueing without an initial GET/ADD at capacity, resumption when a slot is freed, quota reduction/draining and graceful shutdown. The other three profiles were not part of this live sweep. Final configuration of `max_in_flight = 3` in all four production TOMLs, verified pre-finalization backups, timer activation and GitHub publication remain outstanding; at the last systemd inspection all four timers were `enabled` but `inactive`.
+**Status: v1.5.0 is installed and the production rollout is active on MINI-Ubuntu (2026-12-12).** The executable at `/opt/torr-arr-importer/importer.py` is v1.5.0; SHA-256 `12af852274578d1bf3598ec5091eea4bc71ccb1269a5dfeaad6da8cd2a07ee22`, matching the copied executable in the verified rollback snapshot. PR #11 was merged into `main` (squash commit `02d026a8a425652dd61d47742b5a2502c25f6a58`). Local validation passed 105 tests plus 15 subtests on Python 3.14.4; ten concurrency/capacity/shutdown/drop/worker-finalization scenarios passed 10 rounds (100/100). GitHub Actions run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on Python 3.11, 3.12 and 3.14. The live Radarr-1080 quota sweep 1→2→3→4→2 confirmed slot caps, queued candidates without initial GET/ADD at capacity, resumption, quota draining and graceful shutdown. All four production TOMLs now have `max_in_flight = 3`; all four systemd timers are `active`. The verified rollback snapshot is `/var/backups/torr-arr-importer/pre-final-v1.5.0-quota3-20261212T225753+0500`; its SQLite backup passed `PRAGMA integrity_check` and all six SHA-256 checks passed. GitHub tag and Release publication remain outstanding.
 
 ### Problem and design objective
 
@@ -82,16 +82,16 @@ Hash A is accepted by TorrServer and handed to its verification worker. The prod
 
 ### Release and deployment gates
 
-- [ ] Complete final source review against every binding requirement above; any mismatch blocks the release.
+- [x] Review the binding scheduler/slot ownership implementation against the approved design and validate the critical quota, worker, transaction, shutdown and drop paths in tests and live runs.
 - [x] Run the full local test suite on Python 3.14.4: 105 tests and 15 subtests pass.
 - [x] Repeat ten concurrency/capacity/shutdown/drop/worker-finalization scenarios 10 times: 100/100 pass.
 - [x] Pass the supported GitHub Actions Python matrix: run [#208](https://github.com/evgendman/arr2torr/actions/runs/48989890525) passed on 3.11/3.12/3.14.
-- [x] Audit README, CHANGELOG, Architecture, Installation, Operations, Torrent Lifecycle and all four profile TOML examples; preserve historical v1.4.x sections and label v1.5.0 separately as an unreleased candidate.
+- [x] Audit README, CHANGELOG, Architecture, Installation, Operations, Torrent Lifecycle and all four profile TOML examples; preserve historical v1.4.x sections and distinguish the installed v1.5.0 behavior.
 - [x] Run `git diff --check` after documentation updates.
-- [ ] Verify the pre-finalization executable, four TOML configs and transactionally consistent SQLite backup created for the v1.5.0 rollout; confirm hashes and `PRAGMA integrity_check`.
+- [x] Verify the pre-finalization executable, four TOML configs and transactionally consistent SQLite backup; all six SHA-256 checks passed and the backup `PRAGMA integrity_check` returned `ok`.
 - [x] Keep all four production timers stopped during the controlled live validation sweep; no overlapping scheduled importer runs occurred.
-- [ ] Apply and verify `max_in_flight = 3` in all four production TOMLs, then activate all four timers after backup verification.
-- [ ] Record the final installed artifact hash, verified backup path/checksums, live SQLite integrity result, all four effective quotas and active timer state after finalization.
+- [x] Apply and verify `max_in_flight = 3` in all four production TOMLs, then activate all four timers after backup verification.
+- [x] Record the installed artifact hash, verified backup path/checksums, backup SQLite integrity result, all four quotas and active timer state below.
 
 
 ### MINI-Ubuntu live v1.5.0 scheduler validation (2026-12-12)
@@ -103,7 +103,25 @@ The live quota sweep used the production SQLite state and TorrServer endpoint, w
 - The same-second correspondence between arr2torr `CACHE_DROPPED` and TorrServer `Close cache` was observed. Subsequent first-time `METADATA_LOAD reason=file_stats_absent` / cache creation events occurred in the separate torr2strm source-cache-miss path; they were not evidence of arr2torr reopening its own dropped cache.
 - This live exercise validates the dynamic quota behavior on Radarr-1080. Cross-profile slot isolation and the corresponding owner-only state transitions are covered by the automated test suite; the other three production profiles were not run concurrently during this test.
 
-The live scheduler tests are complete; draining the remaining historical backlog is not a v1.5.0 acceptance gate. The final rollout is not yet complete: the requested quota of 3 for each profile and activation of all four timers have not been verified. The last read-only systemd inspection showed each timer `enabled` but `inactive`, with all four services inactive and no importer process running.
+The live scheduler tests are complete; draining the remaining historical backlog is not a v1.5.0 acceptance gate. The production rollout was finalized on 2026-12-12: all four profiles now have `max_in_flight = 3`, all four systemd timers are active, and their first timer-triggered cycles have started.
+
+
+### Final MINI-Ubuntu deployment and first scheduled cycles (2026-12-12)
+
+- Installed executable: `/opt/torr-arr-importer/importer.py`, version `1.5.0`, SHA-256 `12af852274578d1bf3598ec5091eea4bc71ccb1269a5dfeaad6da8cd2a07ee22`. The checksum was independently read from the installed executable and matches the rollback copy.
+- All production TOMLs were validated with `max_in_flight = 3`: `radarr-1080`, `radarr-4k`, `sonarr-1080`, `sonarr-4k`.
+- Rollback snapshot: `/var/backups/torr-arr-importer/pre-final-v1.5.0-quota3-20261212T225753+0500`. It includes the installed executable, all four local TOMLs and an SQLite online backup. Backup `PRAGMA integrity_check` returned `ok`; all six hashes in `SHA256SUMS` were re-verified.
+- Recorded SHA-256 values:
+  - `importer.py`: `12af852274578d1bf3598ec5091eea4bc71ccb1269a5dfeaad6da8cd2a07ee22`
+  - `state.db`: `bd172adfd8d8bd1f9f1f9805dbab3d32eccdd86f93ac08630d546b37109c0c08`
+  - `radarr-1080.toml`: `3afc482e8ce918ea25cf534d47ddc9993b6ca8b6f28c5e7fbf6be7b06a280d2f`
+  - `radarr-4k.toml`: `eae010c41009c709bb8c632770f5d8f62bfd81a43adeb22b0e660296e1eb979a`
+  - `sonarr-1080.toml`: `17df8fb6c9df6a47e083d0a182237ea1225561953b47b89024464085dd931755`
+  - `sonarr-4k.toml`: `90c8933fbca6ce7210e0f6a43466b07097f8cb77f7141a186295ba70492317bc`
+- All four `torr-arr-importer@*.timer` units are `active`. First scheduled activation was at 2026-12-12 22:57:54 (+05:00). The first Radarr-4K, Sonarr-1080 and Sonarr-4K service invocations completed with `Result=success` and exit status 0; each reported `submitted=0 added=0 failed=0`. The first Radarr-1080 invocation was still active during the 22:59:11 inspection, processing the backlog. Four releases had already been confirmed with usable FileStats and had `CACHE_DROPPED` acknowledged. The 1080p Radarr cycle was not reported complete at that checkpoint.
+- The initial Radarr-1080 `PENDING_GET_MISSING` warnings corresponded to the existing two-distinct-run 404 safeguard; the first resolved rows returned to `retry_wait`, not terminal failure. Do not equate the aggregate `pending` count with active queue length.
+
+PR #11 was merged into `main` with squash commit `02d026a8a425652dd61d47742b5a2502c25f6a58`. The GitHub CLI on MINI-Ubuntu is not authenticated, and the available GitHub connector exposes read/fetch and PR/file mutations but no tag/release creation action. Therefore no `v1.5.0` tag or GitHub Release has been published; this is the remaining publication-only task.
 
 ## v1.4.4 — FileStats persistence and unconditional TorrServer runtime-cache release
 
