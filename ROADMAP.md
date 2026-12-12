@@ -92,6 +92,7 @@ Hash A is accepted by TorrServer and handed to its verification worker. The prod
 - [x] Keep all four production timers stopped during the controlled live validation sweep; no overlapping scheduled importer runs occurred.
 - [x] Apply and verify `max_in_flight = 3` in all four production TOMLs, then activate all four timers after backup verification.
 - [x] Record the installed artifact hash, verified backup path/checksums, backup SQLite integrity result, all four quotas and active timer state below.
+- [ ] Create the annotated `v1.5.0` tag and publish the GitHub Release with the v1.5.0 changelog notes.
 
 
 ### MINI-Ubuntu live v1.5.0 scheduler validation (2026-12-12)
@@ -118,7 +119,7 @@ The live scheduler tests are complete; draining the remaining historical backlog
   - `radarr-4k.toml`: `eae010c41009c709bb8c632770f5d8f62bfd81a43adeb22b0e660296e1eb979a`
   - `sonarr-1080.toml`: `17df8fb6c9df6a47e083d0a182237ea1225561953b47b89024464085dd931755`
   - `sonarr-4k.toml`: `90c8933fbca6ce7210e0f6a43466b07097f8cb77f7141a186295ba70492317bc`
-- All four `torr-arr-importer@*.timer` units are `active`. First scheduled activation was at 2026-12-12 22:57:54 (+05:00). The first Radarr-4K, Sonarr-1080 and Sonarr-4K service invocations completed with `Result=success` and exit status 0; each reported `submitted=0 added=0 failed=0`. The first Radarr-1080 invocation was still active during the 22:59:11 inspection, processing the backlog. Four releases had already been confirmed with usable FileStats and had `CACHE_DROPPED` acknowledged. The 1080p Radarr cycle was not reported complete at that checkpoint.
+- All four `torr-arr-importer@*.timer` units are `active`. First scheduled activation was at 2026-12-12 22:57:54 (+05:00). The first Radarr-4K, Sonarr-1080 and Sonarr-4K service invocations completed with `Result=success` and exit status 0; each reported `submitted=0 added=0 failed=0`. The first Radarr-1080 invocation was still active during the 22:59:50 inspection, processing the backlog. Four releases had already been confirmed with usable FileStats and had `CACHE_DROPPED` acknowledged. Three additional hashes had been submitted and occupied three workers (`active=3 configured=3`); the next candidate logged `VERIFY_SLOT_QUOTA_FULL ... get-add=not-sent queued=true`, directly confirming the final production quota. The Radarr-1080 cycle was not reported complete at that checkpoint. The other three timers showed their next scheduled trigger at 23:02:54 (+05:00).
 - The initial Radarr-1080 `PENDING_GET_MISSING` warnings corresponded to the existing two-distinct-run 404 safeguard; the first resolved rows returned to `retry_wait`, not terminal failure. Do not equate the aggregate `pending` count with active queue length.
 
 PR #11 was merged into `main` with squash commit `02d026a8a425652dd61d47742b5a2502c25f6a58`. The GitHub CLI on MINI-Ubuntu is not authenticated, and the available GitHub connector exposes read/fetch and PR/file mutations but no tag/release creation action. Therefore no `v1.5.0` tag or GitHub Release has been published; this is the remaining publication-only task.
