@@ -203,3 +203,22 @@ A lock conflict indicates a run of the same configured instance is already activ
 This service transfers the selected release and the safe metadata subset into TorrServer. It does not resolve a bad indexer result, configure Arr Quality Profiles or Custom Formats, manufacture missing IDs, generate NFO, or materialize the STRM tree. Those belong to the indexer/Arr configuration and downstream library-generation stages.
 
 For the current field mapping and known gaps, see [Architecture](ARCHITECTURE.md) and [Roadmap](../ROADMAP.md).
+
+
+## v1.5.0 development candidate: worker and slot diagnostics (not yet deployed)
+
+The installed production executable remains v1.4.4. The following event names and slot table apply only after the v1.5.0 candidate has passed its release gates and has been explicitly deployed.
+
+- `VERIFY_QUEUED`: an unresolved exact hash has been handed to its own worker.
+- `VERIFY_SLOT_QUOTA_FULL`: all usable slots owned by this profile are occupied or draining. The producer sends no initial GET/ADD for the waiting candidate and waits only for this profile's capacity.
+- `VERIFY_SLOT_WAIT`: the producer is waiting for one of its own workers to release a slot.
+- `VERIFY_SLOTS_RECOVERED`: abandoned leases owned by this profile were recovered after acquiring its ProcessLock; no add/verification attempt is charged.
+- `VERIFY_WORKER_FINISHED`: the worker result and slot-release outcome.
+- `VERIFY_SLOT_LEASE_LOST` / `VERIFY_SLOT_RELEASE_FAILED`: ownership/release invariant violations requiring investigation; do not start other same-profile runs while these remain unexplained.
+- `SHUTDOWN_REQUESTED`: SIGTERM/SIGINT was received. Candidate production stops; active workers defer and release their owned slots before the profile lock is released.
+
+The authoritative slot counters are profile-scoped: occupied and available-free rows must be queried with the relevant `instance_id`. Do not add counts across profiles to make a scheduling decision. The sum of configured profile quotas is informational only.
+
+When a profile's quota is decreased, occupied excess rows are marked draining and are not reassigned. After worker completion, the draining row is deleted. On restart, only the profile that owns an abandoned lease may recover it. The other profile slot rows must remain unchanged.
+
+On a confirmed FileStats result, the worker commits `torrent_file_stats`/`imports`/pending-row removal, releases its slot, then sends `action=drop`. A drop failure remains a durable retry; it is not evidence that the worker slot is still occupied.

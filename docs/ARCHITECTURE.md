@@ -1,6 +1,6 @@
 # Architecture and state model
 
-This document describes the v1.4.4 release candidate and its additive state model. The production deployment baseline on MINI-Ubuntu remains v1.4.3 until pre-upgrade backups are verified. The v1.4.3 runtime/CI/production record is retained below as historical baseline: SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`, 77 tests passed on Python 3.11/3.12/3.14, 3,746 imports, 1,148 terminal failed rows and no active pending rows.
+This document records the installed v1.4.4 state model and the separate v1.5.0 development candidate. The MINI-Ubuntu production baseline is v1.4.4, installed 2026-12-12; source SHA-256 `b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3`. The pre-upgrade executable and SQLite backup were verified. The isolated Radarr-1080 validation stored three FileStats snapshots and completed three cache drops; SQLite integrity was `ok`. All four production timers remain stopped intentionally during v1.5.0 work. The v1.4.3 deployment record below is historical.
 
 ## 1. Source of truth
 
@@ -232,3 +232,19 @@ Apprise delivery is at-least-once. If a request times out after Apprise has alre
              STRM/NFO media trees
 
 The importer is responsible for moving a selected release and its identity data. A downstream STRM/NFO builder is responsible for turning TorrServer's inventory into media-library paths and files.
+
+## 12. v1.5.0 development candidate: per-profile workers and slot ownership
+
+This section specifies the unreleased scheduler candidate. It does not describe the currently installed v1.4.4 runtime.
+
+Each TOML profile provides its own `max_in_flight` quota. The shared `verification_slots` table is partitioned by owner and keyed by `(instance_id, slot_no)`. The quota of one profile does not influence another profile's slots. There is no global concurrency cap; the total configured capacity is a derived sum only.
+
+A profile reconciles only its own rows. Increasing a quota adds free rows; decreasing it deletes excess free rows and marks excess occupied rows `retire_when_free`. Draining rows are not assignable, and are deleted when their current worker releases them. If a later quota increase includes a draining row again, that row becomes active for that profile.
+
+The producer reserves one owned free slot before the initial exact-hash GET or possible ADD. If none is free, that candidate receives no GET/ADD until one of the same profile's workers releases a slot. Idle rows belonging to other profiles are never borrowed. A global active-hash uniqueness constraint prevents duplicate verification without transferring ownership.
+
+Every unresolved hash has its own worker, SQLite connection and TorrServer HTTP client. Worker polling is independent of later candidate discovery, Arr metadata fetches, URL resolution and ADD preparation. Workers issue sequential exact-hash GET requests, so one worker cannot overlap its own hash polls.
+
+After a worker confirms valid FileStats, it atomically commits the FileStats row, successful import and pending-row deletion. It releases its owned verification slot immediately after commit and then issues `action=drop`. A slow/failed drop therefore does not consume verification capacity; its durable retry state remains in `torrent_file_stats`.
+
+Each profile holds its ProcessLock for the full run. On startup, after acquiring that lock, it recovers only its own abandoned occupied rows, clears the related `verification_started_at` without charging attempts, and leaves all other profiles untouched. Graceful SIGTERM/SIGINT stops new candidates, signals workers to defer safely and joins them before releasing the profile lock.

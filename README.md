@@ -4,7 +4,7 @@
 
 arr2torr is the project and documentation home for **torr-arr-importer**, a polling service that transfers releases selected with **Grab** in Radarr or Sonarr directly to the TorrServer API. It is intended for a media workflow where the user wants to start streaming from TorrServer, then expose those streams to a media library through STRM files or another integration.
 
-**Production baseline (2026-12-12): torr-arr-importer v1.4.3 remains installed on MINI-Ubuntu** at `/opt/torr-arr-importer/importer.py`; SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. All four Radarr/Sonarr 1080p/4K timers are enabled. The last verified shared database state was `integrity_check=ok`, 3,746 confirmed imports and 1,148 terminal `failed` rows; there were no active `pending` rows. **v1.4.4 adds persistent FileStats storage and post-persistence TorrServer cache release. It is being prepared for rollout; production replacement and SQLite migration are deliberately held until the current executable and database have been backed up.** See [ROADMAP.md](ROADMAP.md).
+**Production baseline (2026-12-12): torr-arr-importer v1.4.4 is installed on MINI-Ubuntu** at `/opt/torr-arr-importer/importer.py`; SHA-256 `b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3`. The pre-upgrade executable and SQLite backup were verified under `/var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500`. The isolated Radarr-1080 run persisted three FileStats snapshots and completed three cache drops; the post-run database check returned `integrity_check=ok` (imports=4472, pending_adds=1381, terminal_events=2, FileStats rows=3, dropped=3). All four importer timers remain stopped intentionally while the v1.5.0 scheduler redesign is prepared. v1.5.0 is a development candidate and has not been installed on production.
 
 ## Why this exists
 
@@ -89,6 +89,19 @@ Network, authorization, configuration and service-wide errors are not evidence t
 Only usable, non-empty `FileStats` for the exact hash can create a successful-import record. Entries must have positive unique file IDs and unique safe relative paths. In v1.4.4 the normalized file list (ID, path, length; original array order preserved) and SHA-256 are committed to `torrent_file_stats` in the same SQLite transaction that promotes the hash to `imports`. Only after that commit does arr2torr send an unconditional TorrServer `action=drop`. Drop status and retry metadata are stored with the FileStats row; a failed/ambiguous request or interrupted process is retried later, in batches of at most five. `action=drop` closes the active runtime object but does not delete the saved TorrServer DB record; it can interrupt a playback session already using that object.
 
 Existing `imports` rows are not backfilled and are not bulk-reactivated during migration. The new table is populated only when this version actually observes and validates FileStats. Confirmed hashes are not queried again during ordinary runs, preserving the safeguard against resurrecting torrents deliberately removed by the user. `--rebuild` remains the explicit operator-controlled exception.
+
+## v1.5.0 development candidate: independent workers and per-profile quotas
+
+The v1.5.0 candidate starts from the deployed v1.4.4 code and changes only the verification scheduler/slot ownership model:
+
+- Each profile keeps its own TOML `max_in_flight` value. The shared SQLite `verification_slots` table uses composite key `(instance_id, slot_no)`; rows belong to one profile only.
+- There is no shared global pool, fixed global cap or cross-profile borrowing. The aggregate capacity is only the calculated sum of the four configured profile quotas.
+- A profile reserves one of its own slots before the first exact-hash GET or an ADD that can lead to unresolved verification. With no own free slot, the candidate receives no initial GET/ADD.
+- Candidate preparation runs independently from per-hash FileStats workers. Every worker owns its SQLite connection and TorrServer client.
+- Per-profile quota increases create that profile's rows; decreases delete excess free rows and drain excess occupied rows. Only the owning profile recovers abandoned leases.
+- After valid FileStats are committed with the import state, the worker releases its verification slot and then sends `action=drop`. Durable drop retries are independent from verification capacity.
+
+**This is an unreleased development candidate, not the current production behavior.** The installed version remains v1.4.4, and all four production timers remain stopped while v1.5.0 is reviewed and tested.
 
 ## Final-failure Apprise notifications (introduced in v1.3.2; retained in v1.4.3)
 
@@ -221,16 +234,14 @@ The current stored data subset includes source instance name, media type, target
 
 ## Current runtime and publication status
 
-**Installed runtime:** torr-arr-importer v1.4.3 on MINI-Ubuntu, at `/opt/torr-arr-importer/importer.py`, SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`.
+**Installed runtime (2026-12-12): torr-arr-importer v1.4.4** is installed on MINI-Ubuntu at `/opt/torr-arr-importer/importer.py`; SHA-256 `b4261c0e0af0e0e564bf6af3704758c174901998f63ebbf8df8c9b08e983c3f3`. The pre-upgrade executable and SQLite backup were verified under `/var/backups/torr-arr-importer/pre-v1.4.4-20261212T153714+0500`.
 
-**CI:** Tag-specific GitHub Actions [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed on Python 3.11, 3.12 and 3.14; each job compiled the importer, ran 77 tests and verified that the `v1.4.3` tag matches importer `VERSION`.
+**v1.4.4 isolated production validation (2026-12-12):** the Radarr-1080 run confirmed three hashes, persisted three FileStats snapshots and completed three TorrServer cache drops. The post-run SQLite check returned `integrity_check=ok` (imports=4472, pending_adds=1381, terminal_events=2, FileStats rows=3, drop status dropped=3). All four systemd timers remain stopped intentionally while the v1.5.0 scheduler redesign is prepared.
 
-**Production validation (2026-12-10):**
-- Radarr-1080: `submitted=1 added=344 failed=0`; the Bloodsport Prowlarr link was normalized, resolved to a magnet with the expected hash, and then confirmed with usable FileStats.
-- Radarr-4K, Sonarr-1080 and Sonarr-4K: each completed with `submitted=0 added=0 failed=0`; no additional TorrServer add requests were sent by those three runs.
-- Shared SQLite: `integrity_check=ok`; `imports=3746`; `pending_adds=1148`, all terminal `failed` rows; `terminal_events=2`; no active `pending` rows. The detailed source breakdown is in [ROADMAP.md](ROADMAP.md).
-- All four systemd timers are enabled and have future scheduled executions.
+**Latest published stable release:** v1.4.3. Its tag-specific GitHub Actions [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed on Python 3.11, 3.12 and 3.14 (77 tests, compile and exact tag/version check). The annotated [`v1.4.3` tag](https://github.com/evgendman/arr2torr/releases/tag/v1.4.3) points to release commit `759ca9cb18ca35a2a25da2719fb7484f7128457a`; PR #8 was merged into `main` on 2026-12-10. v1.4.4 is installed and isolated-live-validated, but has not been separately tagged or published as a GitHub Release.
 
-**Git publication:** [PR #8](https://github.com/evgendman/arr2torr/pull/8) was merged into `main` on 2026-12-10 (merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`). The annotated [`v1.4.3` tag](https://github.com/evgendman/arr2torr/releases/tag/v1.4.3) points to release commit `759ca9cb18ca35a2a25da2719fb7484f7128457a`. Tag-specific CI [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed, and the stable GitHub Release was published on 2026-12-10. Future `v*` tag pushes run the three-version test matrix and publish a stable release from the corresponding CHANGELOG section only after all tests pass.
+**v1.5.0 development candidate:** the clean local branch `feature/v1.5.0-approved-per-profile-slots` starts directly from v1.4.4 commit `67c5655980411ae9acc9f341ee99026f35525321`. It implements the approved per-profile slot architecture and passes 104 unit tests plus 15 subtests on Python 3.14.4; eight concurrency/shutdown/drop/worker-finalization scenarios passed ten rounds (80/80). The Python 3.11/3.12/3.14 GitHub Actions matrix and final release gates remain pending. v1.5.0 has not been installed on production, tagged or released.
 
-**Closed follow-ups (2026-12-10; not release gates):** optional CPU/request-count benchmarks and a v1.3.5 executable A/B comparison were not performed, and no performance improvement is claimed; the 32 v1.3.3-era rows remain intentionally preserved as legacy history rather than being mass-reclassified; downstream processing was separately exercised end-to-end on 2026-10-21. The 2026-12-10 production validation itself confirms the arr2torr-to-TorrServer hand-off through usable `FileStats`.
+**Historical v1.4.3 production checkpoint (2026-12-10):** Radarr-1080 completed with `submitted=1 added=344 failed=0`; Radarr-4K, Sonarr-1080 and Sonarr-4K each completed with `submitted=0 added=0 failed=0`. The then-current shared SQLite check returned `integrity_check=ok`, imports=3746, pending_adds=1148 (all terminal `failed` rows), terminal_events=2 and no active `pending` rows. All four timers were enabled and had future scheduled executions at that historical checkpoint; they were stopped intentionally after the v1.4.4 isolated validation on 2026-12-12.
+
+**Closed v1.4.3 follow-ups (2026-12-10; not release gates):** optional CPU/request-count benchmarks and a v1.3.5 executable A/B comparison were not performed, and no performance improvement is claimed; the 32 v1.3.3-era rows remain intentionally preserved as legacy history rather than being mass-reclassified; downstream processing was separately exercised end-to-end on 2026-10-21.

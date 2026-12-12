@@ -1,10 +1,10 @@
 # Torrent lifecycle and state transitions
 
-**Release candidate:** torr-arr-importer v1.4.4 adds FileStats persistence and post-commit cache drop. The MINI-Ubuntu production deployment remains v1.4.3 until backups are verified.
+**Installed runtime:** torr-arr-importer v1.4.4 is installed on MINI-Ubuntu (2026-12-12) after verified executable/SQLite backups. The isolated run persisted three FileStats snapshots and completed three cache drops; SQLite integrity was `ok`. All four production timers remain stopped intentionally while v1.5.0 is prepared.
 **Queue/state model:** v1.4.2 bounded verification window, retained in v1.4.4.
 **TorrServer behavior examined:** MatriX.145.
 
-This document describes the v1.4.4 candidate lifecycle. The deployment gate and the v1.4.3 production baseline are recorded in [ROADMAP.md](../ROADMAP.md).
+Sections 1–7 record the v1.4.4 lifecycle and its historical validation. The separate v1.5.0 section below is an unreleased candidate contract. Detailed chronology is recorded in [ROADMAP.md](../ROADMAP.md).
 
 ## 1. What counts as success
 
@@ -162,6 +162,22 @@ The migration creates the table in place and never backfills old `imports` rows.
 
 ## 7. Production validation and scope boundaries
 
-The v1.4.3 production baseline and the v1.4.4 pre-deployment gate are documented in [ROADMAP.md](../ROADMAP.md). On 2026-12-10 the final shared SQLite check returned `integrity_check=ok`; imports=3746; pending_adds=1148 (all terminal `failed` rows); terminal_events=2; there were no active `pending` rows. All four systemd timers were enabled and had future scheduled executions.
+The 2026-12-12 v1.4.4 production installation and isolated run are documented in [ROADMAP.md](../ROADMAP.md). The latest isolated check returned `integrity_check=ok`, imports=4472, pending_adds=1381, terminal_events=2, three FileStats rows and three completed cache drops. All four importer timers were left stopped intentionally. The 2026-12-10 v1.4.3 production counts above in the roadmap are historical, not the current database state.
 
 The 2026-12-10 functional validation confirms the importer-to-TorrServer hand-off and usable FileStats. That batch did not re-test downstream torr2strm file generation, Jellyfin ingestion or playback; the existing end-to-end chain was separately exercised on 2026-10-21. Repeating downstream playback for each importer release is not a publication gate.
+
+
+## 8. v1.5.0 development candidate: per-profile FileStats workers
+
+This section records the agreed but unreleased slot/worker model; it does not change the v1.4.4 runtime described above.
+
+- Each Radarr/Sonarr profile has an independent TOML `max_in_flight` quota.
+- Shared SQLite slot rows use the composite primary key `(instance_id, slot_no)`. The owner may only manage its own rows.
+- There is no global pool, global cap or borrowing. Total capacity is the derived sum of the per-profile quotas only.
+- A slot is reserved from the current profile before the initial exact-hash GET/possible ADD. If no own slot is available, no GET/ADD is issued for the candidate until an own slot is released.
+- Candidate preparation and FileStats worker polling are independent. Every worker owns its SQLite connection and TorrServer HTTP client and polls one exact hash sequentially.
+- Quota decreases delete excess free rows and mark occupied excess rows draining. They are deleted after worker release; an owner-only restart recovery removes abandoned draining rows.
+- After valid FileStats are committed atomically with the import and pending-row changes, the worker releases its slot and sends `action=drop`. The durable drop retry is independent of worker-slot occupancy.
+- Graceful shutdown stops candidate production and joins workers after safe deferral. Hard-kill recovery is restricted to the same profile after it acquires its ProcessLock.
+
+Do not use the v1.5.0 candidate model as an operational procedure until its code review, supported-version CI, release approval and production deployment are explicitly complete.

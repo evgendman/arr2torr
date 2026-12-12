@@ -1,6 +1,17 @@
 # Changelog
 
-## torr-arr-importer v1.4.4 — persist FileStats and release TorrServer runtime cache (release candidate; production rollout pending backup)
+## torr-arr-importer v1.5.0 — independent FileStats workers with per-profile slot quotas (development candidate; not released)
+
+- Start from the deployed v1.4.4 source commit and preserve its FileStats persistence, exact-hash validation, durable cache-drop retries, Arr blocklist and notification behavior.
+- Replace the shared in-run polling carousel with independent per-hash FileStats workers so slow preparation of a later candidate does not block earlier workers.
+- Add an individual `max_in_flight` quota to each profile TOML and a shared SQLite `verification_slots` table with composite primary key `(instance_id, slot_no)`. There is no global pool, global cap or cross-profile slot borrowing; total capacity is only the derived sum of per-profile quotas.
+- Reconcile each profile's rows independently. Quota decreases delete excess free rows and mark excess occupied rows draining; only the owning profile can recover or release its leases.
+- Reserve a profile-owned slot before the first exact-hash GET/possible ADD. Each verification worker has its own SQLite connection and TorrServer HTTP client.
+- Commit FileStats/import/pending state atomically, release the verification slot after commit, and only then send `action=drop`; durable drop retries are independent of verification-slot occupancy.
+- **Local validation:** Python 3.14.4 compilation passed; 104 unit tests and 15 subtests pass. Eight race/shutdown/drop/worker-finalization tests passed 10 consecutive rounds (80/80).
+- **Release status:** development candidate only. GitHub Actions on Python 3.11/3.12/3.14, final source/documentation review and deployment gates remain pending. Nothing from v1.5.0 has been installed on production.
+
+## torr-arr-importer v1.4.4 — persist FileStats and release TorrServer runtime cache (installed and isolated-live-validated; 2026-12-12)
 
 - Additive SQLite migration creates `torrent_file_stats`; existing `imports`, `pending_adds` and terminal history are preserved.
 - After FileStats for an exact infohash pass validation, persist the ordered file inventory (file ID, relative path and length) plus schema version, capture timestamp and SHA-256 checksum.
@@ -9,8 +20,8 @@
 - Track drop attempts in the same row. Network/API failures and interrupted attempts remain retryable; later importer invocations retry at most five due/stale drops, with a five-minute retry delay and a 15-minute stale-claim lease. A new verification preserves another profile’s active drop claim instead of issuing a concurrent duplicate.
 - Do not backfill old `imports` rows or scan/reactivate the existing TorrServer inventory during migration. FileStats are saved only for hashes whose valid structures are actually observed by v1.4.4.
 - Keep the existing five-slot verification window, add retry rules, deliberate-removal safeguard, blocklist/notification behavior and all four profile configuration formats unchanged.
-- **Validation:** 89 unit tests pass locally on Python 3.14; `py_compile` and `git diff --check` pass. Tag-specific CI matrix and production installation are release gates; production rollout is pending a verified backup of the current executable and SQLite database.
-- **Deployment:** not yet installed on MINI-Ubuntu. The current production executable remains v1.4.3 until pre-upgrade backups are verified.
+- **Validation:** 89 unit tests and 15 subtests passed locally on Python 3.14.4; `py_compile`, additive-migration tests and `git diff --check` passed.
+- **Deployment:** installed on MINI-Ubuntu after verified pre-upgrade executable/SQLite backups. The isolated Radarr-1080 run persisted three FileStats rows and completed three cache drops; the post-run database integrity check returned `ok`. All four timers were left stopped intentionally for the v1.5.0 scheduler redesign.
 
 ## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (installed, production-live-validated, merged and released; 2026-12-10)
 
@@ -74,7 +85,7 @@
 - Preserve the strict success contract: only non-empty, safe `FileStats` for the exact hash can enter successful-import history. Preserve shared SQLite coordination, deliberate-removal protection, rebuild/retry commands, blocklisting, Seerr Watchlist and notifications.
 - Add an in-place `missing_observations` migration to track consecutive 404 observations without deleting or resetting the existing shared state database.
 - Add regression coverage for immediate readiness, deferred verification, empty cycles, exact-hash reads, present/incomplete and DB-only entries, ambiguous 404 handling, retry counters, rebuild and cross-instance claims.
-- **Historical validation:** the v1.4.0 branch passed GitHub Actions run #149 on Python 3.11/3.12 with 59 tests each. Its hash-addressed lookup and no-full-inventory foundation was superseded by v1.4.1's in-run verification, then extended by v1.4.2/v1.4.3 and is present in the current v1.4.3 runtime. v1.4.0 itself was not separately installed or released.
+- **Historical validation:** the v1.4.0 branch passed GitHub Actions run #149 on Python 3.11/3.12 with 59 tests each. Its hash-addressed lookup and no-full-inventory foundation was superseded by v1.4.1's in-run verification, then extended by v1.4.2/v1.4.3 and was present in the v1.4.3 runtime at that historical checkpoint; v1.4.4 retains the foundation. v1.4.0 itself was not separately installed or released.
 
 ## torr-arr-importer v1.3.5 — deployed and live-validated (2026-10-29)
 
@@ -102,7 +113,7 @@
 - **Live verification on MINI-Ubuntu (2026-10-29):** the installed program reports `1.3.4`; SHA-256 `cb10e78ab5f9e94d36af5cb77622ad86601a505bb1410f85bbe458d3dd82c3f4` matches source commit `78ba4801e5e1fc3cfdc4cb620e2e55853e61573c`. Twenty new/replacement additions were observed reaching `ADDED verification=usable-file-stats`.
 - Seven terminally failed release choices reached Radarr's native failed-history action and logged `RADARR_BLOCKLIST_BLOCKED`: *Leaves of Grass*, *Keeping the Faith*, *The French Dispatch*, *Motherless Brooklyn*, *Isle of Dogs*, and two *Sausage Party* releases. Three grouped critical Apprise sends were acknowledged with HTTP 200, for batches of two, four and one item. Five alternate releases subsequently passed `FileStats` verification; the *Sausage Party* HDRip 480p alternative also exhausted three attempts and was blocklisted, but no working replacement had appeared by the 13:05:54 run.
 - The existing SQLite history was retained. The 32 historical rows accepted by v1.3.3's weaker list-only criterion have not been automatically reclassified; on 2026-12-10 they were explicitly retained as legacy history, closing retrospective reclassification as a release follow-up.
-- Superseded by v1.3.5 on 2026-10-29; current runtime identity and live validation are recorded in the top changelog entry.
+- Superseded by v1.3.5 on 2026-10-29; the later installed v1.4.4 runtime and validation are recorded in the v1.4.4 changelog entry above.
 
 ## torr-arr-importer v1.3.3 (historical test build on the branch later merged as PR #4)
 

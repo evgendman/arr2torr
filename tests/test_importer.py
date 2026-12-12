@@ -3,6 +3,7 @@ import sqlite3
 import sys
 import threading
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -168,6 +169,290 @@ def make_config(root):
         radarr_blocklist_enabled=True,
         sonarr_blocklist_enabled=True,
     )
+
+
+class VerificationSlotTests(unittest.TestCase):
+    def open_db(self, root):
+        return importer.StateDB(str(root / "state.db"))
+
+    def test_profiles_have_independent_quotas_and_composite_primary_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self.open_db(root)
+            db.reconcile_verification_slots("radarr-1080", 6)
+            db.reconcile_verification_slots("sonarr-4k", 3)
+
+            info = db.conn.execute("PRAGMA table_info(verification_slots)").fetchall()
+            primary_key = [
+                row["name"] for row in sorted(info, key=lambda row: row["pk"])
+                if int(row["pk"]) > 0
+            ]
+            self.assertEqual(primary_key, ["instance_id", "slot_no"])
+            self.assertEqual(
+                db.conn.execute("SELECT COUNT(*) FROM verification_slots").fetchone()[0],
+                9,
+            )
+            self.assertEqual(db.verification_slot_counts("radarr-1080"), (0, 6))
+            self.assertEqual(db.verification_slot_counts("sonarr-4k"), (0, 3))
+
+            for index in range(6):
+                claim = db.claim_verification_slot(
+                    "radarr-1080", f"{index + 1:040x}", "radarr-run",
+                )
+                self.assertIsInstance(claim, tuple)
+            for index in range(3):
+                claim = db.claim_verification_slot(
+                    "sonarr-4k", f"{index + 20:040x}", "sonarr-run",
+                )
+                self.assertIsInstance(claim, tuple)
+
+            self.assertEqual(
+                db.claim_verification_slot("radarr-1080", "a" * 40, "overflow"),
+                "no_free_slot",
+            )
+            self.assertEqual(db.verification_slot_counts("radarr-1080"), (6, 0))
+            self.assertEqual(db.verification_slot_counts("sonarr-4k"), (3, 0))
+            db.close()
+
+    def test_duplicate_hash_is_global_but_foreign_slots_cannot_be_claimed_or_released(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self.open_db(Path(tmp))
+            db.reconcile_verification_slots("radarr-1080", 2)
+            db.reconcile_verification_slots("sonarr-1080", 2)
+            claim = db.claim_verification_slot("radarr-1080", HASH1, "radarr-run")
+            self.assertIsInstance(claim, tuple)
+            slot_no, token = claim
+
+            self.assertEqual(
+                db.claim_verification_slot("sonarr-1080", HASH1, "sonarr-run"),
+                "already_claimed",
+            )
+            self.assertFalse(
+                db.release_verification_slot("sonarr-1080", slot_no, token)
+            )
+            self.assertFalse(
+                db.heartbeat_verification_slot("sonarr-1080", slot_no, token)
+            )
+            self.assertTrue(
+                db.heartbeat_verification_slot("radarr-1080", slot_no, token)
+            )
+            self.assertEqual(db.verification_slot_counts("radarr-1080"), (1, 1))
+            self.assertEqual(db.verification_slot_counts("sonarr-1080"), (0, 2))
+            db.close()
+
+    def test_same_profile_slot_claim_is_atomic_under_concurrent_contenders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self.open_db(root)
+            db.reconcile_verification_slots("radarr-1080", 1)
+            db.close()
+
+            barrier = threading.Barrier(2)
+            results = []
+            result_lock = threading.Lock()
+
+            def contender(torrent_hash):
+                worker_db = importer.StateDB(str(root / "state.db"), initialize=False)
+                try:
+                    barrier.wait(timeout=3)
+                    result = worker_db.claim_verification_slot(
+                        "radarr-1080", torrent_hash, "same-profile-run",
+                    )
+                    with result_lock:
+                        results.append(result)
+                finally:
+                    worker_db.close()
+
+            threads = [
+                threading.Thread(target=contender, args=("1" * 40,)),
+                threading.Thread(target=contender, args=("2" * 40,)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+
+            self.assertEqual(sum(isinstance(result, tuple) for result in results), 1)
+            self.assertEqual(results.count("no_free_slot"), 1)
+
+    def test_quota_decrease_drains_occupied_excess_slots_and_deletes_free_excess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self.open_db(Path(tmp))
+            db.reconcile_verification_slots("radarr-1080", 4)
+            claims = [
+                db.claim_verification_slot("radarr-1080", f"{i:040x}", "run")
+                for i in range(1, 4)
+            ]
+            self.assertTrue(all(isinstance(claim, tuple) for claim in claims))
+
+            db.reconcile_verification_slots("radarr-1080", 2)
+            rows = db.conn.execute(
+                """SELECT slot_no, status, retire_when_free
+                   FROM verification_slots WHERE instance_id = 'radarr-1080'
+                   ORDER BY slot_no"""
+            ).fetchall()
+            self.assertEqual(
+                [(row["slot_no"], row["status"], row["retire_when_free"]) for row in rows],
+                [(1, "occupied", 0), (2, "occupied", 0), (3, "occupied", 1)],
+            )
+
+            slot3, token3 = claims[2]
+            self.assertTrue(db.release_verification_slot("radarr-1080", slot3, token3))
+            rows = db.conn.execute(
+                """SELECT slot_no FROM verification_slots
+                   WHERE instance_id = 'radarr-1080' ORDER BY slot_no"""
+            ).fetchall()
+            self.assertEqual([row["slot_no"] for row in rows], [1, 2])
+            self.assertEqual(db.verification_slot_counts("radarr-1080"), (2, 0))
+            db.close()
+
+    def test_profile_toml_max_in_flight_values_are_independent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_dir = Path(__file__).resolve().parents[1] / "config"
+            expected = {
+                "radarr-1080": 2,
+                "radarr-4k": 3,
+                "sonarr-1080": 4,
+                "sonarr-4k": 7,
+            }
+            loaded = {}
+            for name, value in expected.items():
+                original = (config_dir / f"{name}.toml.example").read_text()
+                updated = []
+                for line in original.splitlines():
+                    if line.startswith("max_in_flight = "):
+                        line = f"max_in_flight = {value} # test override"
+                    updated.append(line)
+                config_path = root / f"{name}.toml"
+                config_path.write_text("\n".join(updated) + "\n")
+                loaded[name] = importer.config_from_file(str(config_path)).max_in_flight
+
+            self.assertEqual(loaded, expected)
+            with self.assertRaises(ValueError):
+                importer.replace(make_config(root), max_in_flight=0).normalized()
+
+    def test_restart_recovery_deletes_abandoned_draining_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self.open_db(root)
+            db.reconcile_verification_slots("radarr-1080", 3)
+            claims = [
+                db.claim_verification_slot("radarr-1080", f"{index:040x}", "interrupted-run")
+                for index in range(1, 4)
+            ]
+            self.assertTrue(all(isinstance(claim, tuple) for claim in claims))
+            db.reconcile_verification_slots("radarr-1080", 2)
+            draining = db.conn.execute(
+                """SELECT retire_when_free FROM verification_slots
+                   WHERE instance_id='radarr-1080' AND slot_no=3"""
+            ).fetchone()
+            self.assertEqual(draining["retire_when_free"], 1)
+            db.close()
+
+            restarted = self.open_db(root)
+            self.assertEqual(restarted.recover_abandoned_verification_slots("radarr-1080"), 3)
+            restarted.reconcile_verification_slots("radarr-1080", 2)
+            slot_numbers = [
+                row["slot_no"] for row in restarted.conn.execute(
+                    "SELECT slot_no FROM verification_slots WHERE instance_id='radarr-1080' ORDER BY slot_no"
+                )
+            ]
+            self.assertEqual(slot_numbers, [1, 2])
+            self.assertEqual(restarted.verification_slot_counts("radarr-1080"), (0, 2))
+            restarted.close()
+
+    def test_quota_increase_adds_only_own_rows_and_revives_own_draining_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self.open_db(Path(tmp))
+            db.reconcile_verification_slots("radarr-1080", 1)
+            db.reconcile_verification_slots("sonarr-1080", 2)
+            claim = db.claim_verification_slot("radarr-1080", HASH1, "run")
+            self.assertIsInstance(claim, tuple)
+            slot_no, token = claim
+
+            db.reconcile_verification_slots("radarr-1080", 3)
+            self.assertTrue(db.heartbeat_verification_slot("radarr-1080", slot_no, token))
+            rows = db.conn.execute(
+                "SELECT slot_no, retire_when_free FROM verification_slots WHERE instance_id=? ORDER BY slot_no",
+                ("radarr-1080",),
+            ).fetchall()
+            self.assertEqual([(r["slot_no"], r["retire_when_free"]) for r in rows], [(1, 0), (2, 0), (3, 0)])
+            self.assertEqual(db.verification_slot_counts("sonarr-1080"), (0, 2))
+            self.assertEqual(
+                db.conn.execute(
+                    "SELECT COUNT(*) FROM verification_slots WHERE instance_id='sonarr-1080'"
+                ).fetchone()[0],
+                2,
+            )
+            db.close()
+
+    def test_reconciliation_recovers_only_calling_profile_leases_without_charging_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self.open_db(root)
+            db.reconcile_verification_slots("radarr-1080", 2)
+            db.reconcile_verification_slots("sonarr-4k", 2)
+
+            grab = make_grab(HASH1, 10, "Interrupted candidate")
+            self.assertTrue(db.claim_pending(grab, "radarr-1080", {}, 10))
+            self.assertTrue(db.begin_verification_window(HASH1))
+            radarr_claim = db.claim_verification_slot("radarr-1080", HASH1, "old-radarr-run")
+            sonarr_claim = db.claim_verification_slot("sonarr-4k", "7" * 40, "live-sonarr-run")
+            self.assertIsInstance(radarr_claim, tuple)
+            self.assertIsInstance(sonarr_claim, tuple)
+            db.close()
+
+            recovered = self.open_db(root)
+            self.assertEqual(recovered.recover_abandoned_verification_slots("radarr-1080"), 1)
+            recovered.reconcile_verification_slots("radarr-1080", 2)
+            pending = recovered.pending_rows("radarr-1080")
+            self.assertEqual(len(pending), 1)
+            self.assertIsNone(pending[0]["verification_started_at"])
+            self.assertEqual(pending[0]["last_status"], "verification-worker-interrupted-recovered")
+            self.assertEqual(pending[0]["verification_attempt_count"], 0)
+            self.assertEqual(pending[0]["attempt_count"], 0)
+            self.assertEqual(recovered.verification_slot_counts("radarr-1080"), (0, 2))
+            self.assertEqual(recovered.verification_slot_counts("sonarr-4k"), (1, 1))
+
+            foreign = recovered.conn.execute(
+                """SELECT instance_id, status, torrent_hash FROM verification_slots
+                   WHERE instance_id='sonarr-4k' AND status='occupied'"""
+            ).fetchone()
+            self.assertEqual(
+                (foreign["instance_id"], foreign["status"], foreign["torrent_hash"]),
+                ("sonarr-4k", "occupied", "7" * 40),
+            )
+            recovered.close()
+
+    def test_profile_process_lock_prevents_recovery_while_same_profile_is_live(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_path = str(root / "radarr-1080.lock")
+            first_lock = importer.ProcessLock(lock_path)
+            first_lock.__enter__()
+            try:
+                db = self.open_db(root)
+                db.reconcile_verification_slots("radarr-1080", 1)
+                claim = db.claim_verification_slot("radarr-1080", HASH1, "live-run")
+                self.assertIsInstance(claim, tuple)
+
+                second_lock = importer.ProcessLock(lock_path)
+                with self.assertRaises(importer.ImporterError):
+                    second_lock.__enter__()
+                self.assertEqual(db.verification_slot_counts("radarr-1080"), (1, 0))
+                db.close()
+            finally:
+                first_lock.__exit__(None, None, None)
+
+            second_lock = importer.ProcessLock(lock_path)
+            with second_lock:
+                db = self.open_db(root)
+                self.assertEqual(db.recover_abandoned_verification_slots("radarr-1080"), 1)
+                db.reconcile_verification_slots("radarr-1080", 1)
+                self.assertEqual(db.verification_slot_counts("radarr-1080"), (0, 1))
+                db.close()
 
 
 class VerificationEvidenceTests(unittest.TestCase):
@@ -742,6 +1027,9 @@ class BatchVerificationTests(unittest.TestCase):
                 return ready_record(HASH1)
 
             clock = FakeClock()
+            def advance_wait(seconds):
+                clock.sleep(seconds)
+                return False
             with (
                 mock.patch.object(importer, "fetch_history", return_value=[grab]),
                 mock.patch.object(importer, "fetch_torrserver") as list_mock,
@@ -752,7 +1040,7 @@ class BatchVerificationTests(unittest.TestCase):
                     return_value={"hash": HASH1, "stat_string": "Torrent added"},
                 ) as add_mock,
                 mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
-                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep) as sleep_mock,
+                mock.patch.object(importer.SHUTDOWN_EVENT, "wait", side_effect=advance_wait) as wait_mock,
             ):
                 rc = importer.run(cfg)
 
@@ -760,7 +1048,7 @@ class BatchVerificationTests(unittest.TestCase):
             self.assertEqual(get_mock.call_count, 3)
             add_mock.assert_called_once()
             list_mock.assert_not_called()
-            self.assertEqual(sleep_mock.call_count, 2)
+            self.assertGreaterEqual(wait_mock.call_count, 2)
             db = importer.StateDB(cfg.state_db)
             self.assertEqual(db.all_hashes(), {HASH1})
             self.assertEqual(db.pending_rows(), [])
@@ -804,6 +1092,9 @@ class BatchVerificationTests(unittest.TestCase):
                 grab = make_grab()
                 existing = {"hash": HASH1, "stat": 5, "stat_string": status}
                 clock = FakeClock()
+                def advance_wait(seconds):
+                    clock.sleep(seconds)
+                    return False
                 with (
                     mock.patch.object(importer, "fetch_history", return_value=[grab]),
                     mock.patch.object(importer, "fetch_torrserver") as list_mock,
@@ -811,7 +1102,7 @@ class BatchVerificationTests(unittest.TestCase):
                     mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
                     mock.patch.object(importer, "add_to_torrserver") as add_mock,
                     mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
-                    mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
+                    mock.patch.object(importer.SHUTDOWN_EVENT, "wait", side_effect=advance_wait),
                 ):
                     rc = importer.run(cfg)
 
@@ -1018,14 +1309,16 @@ class BatchVerificationTests(unittest.TestCase):
                     importer, "add_to_torrserver",
                     return_value={"hash": HASH1, "stat_string": "Torrent added"},
                 ) as add_mock,
-                mock.patch.object(importer.time, "sleep") as sleep_mock,
+                mock.patch.object(importer.SHUTDOWN_EVENT, "wait", return_value=False) as wait_mock,
             ):
                 rc = importer.run(cfg)
 
             self.assertEqual(rc, 0)
             self.assertEqual(get_mock.call_count, 2)
             add_mock.assert_called_once()
-            sleep_mock.assert_called_once()
+            # The post-add 404 is observed by the dedicated worker after its
+            # configured first-poll interval, not by a producer-side carousel.
+            wait_mock.assert_called_once()
             db = importer.StateDB(cfg.state_db)
             row = db.pending_rows()[0]
             self.assertEqual(row["attempt_count"], 1)
@@ -1157,7 +1450,7 @@ class BatchVerificationTests(unittest.TestCase):
 
 
 
-    def test_shared_carousel_removes_each_hash_immediately_after_file_stats(self):
+    def test_independent_workers_confirm_each_hash_as_soon_as_file_stats_are_ready(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
             grabs = [
@@ -1165,22 +1458,23 @@ class BatchVerificationTests(unittest.TestCase):
                 make_grab(HASH2, 2, "Slow Movie"),
             ]
             calls = {HASH1: 0, HASH2: 0}
+            calls_lock = threading.Lock()
 
             def get_item(_cfg, _ts, torrent_hash):
-                calls[torrent_hash] += 1
-                count = calls[torrent_hash]
+                with calls_lock:
+                    calls[torrent_hash] += 1
+                    count = calls[torrent_hash]
                 if count == 1:
                     raise self.get_404(_cfg, _ts, torrent_hash)
-                if torrent_hash == HASH1 and count >= 3:
+                if torrent_hash == HASH1 and count >= 2:
                     return ready_record(HASH1, "Fast Movie")
-                if torrent_hash == HASH2 and count >= 4:
+                if torrent_hash == HASH2 and count >= 3:
                     return ready_record(HASH2, "Slow Movie")
                 return {
                     "hash": torrent_hash, "stat": 1,
                     "stat_string": "Torrent getting info",
                 }
 
-            clock = FakeClock()
             with (
                 mock.patch.object(importer, "fetch_history", return_value=grabs),
                 mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
@@ -1191,20 +1485,18 @@ class BatchVerificationTests(unittest.TestCase):
                         "hash": grab.hash, "stat_string": "Torrent added",
                     },
                 ) as add_mock,
-                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
-                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep) as sleep_mock,
             ):
                 rc = importer.run(cfg)
 
             self.assertEqual(rc, 0)
             self.assertEqual(add_mock.call_count, 2)
-            self.assertEqual(calls[HASH1], 3)  # no more reads after its success
-            self.assertEqual(calls[HASH2], 4)
-            self.assertEqual(get_mock.call_count, 7)
-            self.assertEqual(sleep_mock.call_count, 3)
+            self.assertGreaterEqual(calls[HASH1], 2)
+            self.assertGreaterEqual(calls[HASH2], 3)
+            self.assertEqual(get_mock.call_count, sum(calls.values()))
             db = importer.StateDB(cfg.state_db)
             self.assertEqual(db.all_hashes(), {HASH1, HASH2})
             self.assertEqual(db.pending_rows(), [])
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
             db.close()
             self.assertEqual(self.drop_cache_mock.call_count, 2)
             self.assertEqual(
@@ -1212,6 +1504,325 @@ class BatchVerificationTests(unittest.TestCase):
                 {HASH1, HASH2},
             )
 
+    def test_worker_result_is_published_even_if_close_reports_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            main_thread_id = threading.get_ident()
+            worker_close_errors = []
+            original_close = importer.StateDB.close
+            calls = 0
+
+            def close_with_error(db):
+                if threading.get_ident() != main_thread_id:
+                    original_close(db)
+                    worker_close_errors.append(threading.get_ident())
+                    raise RuntimeError("simulated worker SQLite close error")
+                return original_close(db)
+
+            def get_item(_cfg, _ts, torrent_hash):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return {
+                        "hash": HASH1, "stat": 1,
+                        "stat_string": "Torrent in db",
+                    }
+                return ready_record(HASH1)
+
+            with (
+                mock.patch.object(importer.StateDB, "close", new=close_with_error),
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(importer, "drop_torrent_cache", return_value=True),
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+
+            self.assertEqual(len(worker_close_errors), 1)
+            db = importer.StateDB(cfg.state_db)
+            self.assertIn(HASH1, db.all_hashes())
+            self.assertEqual(db.pending_rows(), [])
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
+            db.close()
+
+    def test_worker_releases_slot_before_failed_cache_drop_is_queued_for_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            drop_observed = threading.Event()
+            observed = {}
+
+            def failed_drop(_cfg, _ts, worker_db, torrent_hash):
+                # The FileStats/import transaction must already be durable and
+                # the verification slot must already be free before drop work.
+                observed["slot_counts"] = worker_db.verification_slot_counts(cfg.name)
+                observed["files"] = worker_db.conn.execute(
+                    "SELECT 1 FROM torrent_file_stats WHERE hash=?", (torrent_hash,),
+                ).fetchone()
+                observed["imported"] = worker_db.conn.execute(
+                    "SELECT 1 FROM imports WHERE hash=?", (torrent_hash,),
+                ).fetchone()
+                observed["pending"] = worker_db.conn.execute(
+                    "SELECT 1 FROM pending_adds WHERE hash=?", (torrent_hash,),
+                ).fetchone()
+                self.assertTrue(worker_db.claim_cache_drop(torrent_hash))
+                worker_db.defer_cache_drop(torrent_hash, "simulated action=drop timeout")
+                drop_observed.set()
+                return False
+
+            calls = 0
+            def get_item(_cfg, _ts, torrent_hash):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return {
+                        "hash": HASH1, "stat": 1,
+                        "stat_string": "Torrent in db",
+                    }
+                return ready_record(HASH1)
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(importer, "drop_torrent_cache", side_effect=failed_drop),
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+
+            self.assertTrue(drop_observed.is_set())
+            self.assertEqual(observed["slot_counts"], (0, cfg.max_in_flight))
+            self.assertIsNotNone(observed["files"])
+            self.assertIsNotNone(observed["imported"])
+            self.assertIsNone(observed["pending"])
+
+            db = importer.StateDB(cfg.state_db)
+            row = db.conn.execute(
+                "SELECT cache_drop_status, cache_drop_last_error, cache_drop_next_retry_at "
+                "FROM torrent_file_stats WHERE hash=?",
+                (HASH1,),
+            ).fetchone()
+            self.assertEqual(row["cache_drop_status"], "pending")
+            self.assertEqual(row["cache_drop_last_error"], "simulated action=drop timeout")
+            self.assertIsNotNone(row["cache_drop_next_retry_at"])
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
+            db.close()
+
+    def test_worker_opens_its_own_sqlite_connection_in_its_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            producer_thread_id = threading.get_ident()
+            worker_thread_ids = []
+            original_state_db = importer.StateDB
+
+            def state_db_factory(path, *, initialize=True):
+                if not initialize:
+                    worker_thread_ids.append(threading.get_ident())
+                return original_state_db(path, initialize=initialize)
+
+            calls = 0
+            def get_item(_cfg, _ts, torrent_hash):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return {
+                        "hash": HASH1, "stat": 1,
+                        "stat_string": "Torrent in db",
+                    }
+                return ready_record(HASH1)
+
+            with (
+                mock.patch.object(importer, "StateDB", side_effect=state_db_factory),
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+
+            self.assertEqual(len(worker_thread_ids), 1)
+            self.assertNotEqual(worker_thread_ids[0], producer_thread_id)
+            db = original_state_db(cfg.state_db)
+            self.assertIn(HASH1, db.all_hashes())
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
+            db.close()
+
+    def test_worker_sqlite_open_failure_uses_producer_fallback_to_release_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            grab = make_grab()
+            original_state_db = importer.StateDB
+            def state_db_factory(path, *, initialize=True):
+                if not initialize:
+                    raise RuntimeError("simulated worker SQLite open failure")
+                return original_state_db(path, initialize=initialize)
+
+            with (
+                mock.patch.object(importer, "StateDB", side_effect=state_db_factory),
+                mock.patch.object(importer, "fetch_history", return_value=[grab]),
+                mock.patch.object(importer, "fetch_torrserver_item", return_value={
+                    "hash": HASH1, "stat": 1, "stat_string": "Torrent in db",
+                }),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+
+            db = original_state_db(cfg.state_db)
+            pending = db.pending_rows(cfg.name)
+            self.assertEqual(len(pending), 1)
+            self.assertIsNone(pending[0]["verification_started_at"])
+            self.assertEqual(pending[0]["last_status"], "verification-worker-state-unavailable")
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
+            db.close()
+
+    def test_graceful_shutdown_defers_worker_and_leaves_later_candidate_unsubmitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            cfg = importer.replace(cfg, max_in_flight=1)
+            grabs = [
+                make_grab(HASH1, 1, "Active Candidate"),
+                make_grab(HASH2, 2, "Later Candidate"),
+            ]
+            calls = {HASH1: 0, HASH2: 0}
+            calls_lock = threading.Lock()
+
+            def get_item(_cfg, _ts, torrent_hash):
+                with calls_lock:
+                    calls[torrent_hash] += 1
+                    count = calls[torrent_hash]
+                if torrent_hash == HASH1 and count == 1:
+                    return {
+                        "hash": HASH1, "stat": 1,
+                        "stat_string": "Torrent in db",
+                    }
+                if torrent_hash == HASH1 and count == 2:
+                    importer.SHUTDOWN_EVENT.set()
+                    return {
+                        "hash": HASH1, "stat": 1,
+                        "stat_string": "Torrent getting info",
+                    }
+                raise AssertionError(f"Unexpected TorrServer GET for {torrent_hash}")
+
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=grabs),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(importer, "add_to_torrserver") as add_mock,
+            ):
+                self.assertEqual(importer.run(cfg), 0)
+
+            add_mock.assert_not_called()
+            self.assertEqual(calls[HASH1], 2)
+            self.assertEqual(calls[HASH2], 0)
+            db = importer.StateDB(cfg.state_db)
+            pending = db.pending_rows(cfg.name)
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["hash"], HASH1)
+            self.assertIsNone(pending[0]["verification_started_at"])
+            self.assertEqual(pending[0]["last_status"], "verification-shutdown-deferred")
+            self.assertEqual(pending[0]["attempt_count"], 0)
+            self.assertEqual(pending[0]["verification_attempt_count"], 0)
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
+            db.close()
+            self.assertFalse(importer.SHUTDOWN_EVENT.is_set())
+
+    def test_full_own_quota_does_not_borrow_idle_slots_from_another_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root)
+            cfg = importer.replace(cfg, max_in_flight=1)
+            grabs = [
+                make_grab(HASH1, 1, "Slot Owner"),
+                make_grab(HASH2, 2, "Waiting Candidate"),
+            ]
+            db = importer.StateDB(cfg.state_db)
+            db.reconcile_verification_slots("sonarr-4k", 3)
+            db.close()
+
+            worker_poll_entered = threading.Event()
+            allow_worker_to_finish = threading.Event()
+            first_hash_committed = threading.Event()
+            second_hash_get_seen = threading.Event()
+            events = []
+            calls = {HASH1: 0, HASH2: 0}
+            calls_lock = threading.Lock()
+
+            def get_item(_cfg, _ts, torrent_hash):
+                with calls_lock:
+                    calls[torrent_hash] += 1
+                    count = calls[torrent_hash]
+                    events.append(("get", torrent_hash, time.monotonic()))
+                if torrent_hash == HASH1 and count == 1:
+                    return {
+                        "hash": HASH1, "stat": 1,
+                        "stat_string": "Torrent in db",
+                    }
+                if torrent_hash == HASH1 and count == 2:
+                    worker_poll_entered.set()
+                    if not allow_worker_to_finish.wait(timeout=5):
+                        raise AssertionError("test did not release first hash worker")
+                    return ready_record(HASH1, "Slot Owner")
+                if torrent_hash == HASH2:
+                    # At this point A has committed and freed the only Radarr
+                    # slot. Sonarr's three free rows must still remain untouched.
+                    second_hash_get_seen.set()
+                    return self.get_404(_cfg, _ts, torrent_hash)
+                raise AssertionError(f"Unexpected GET for {torrent_hash}")
+
+            def observed_drop(_cfg, _ts, worker_db, torrent_hash):
+                if torrent_hash == HASH1:
+                    self.assertEqual(worker_db.verification_slot_counts(cfg.name), (0, 1))
+                    self.assertEqual(worker_db.verification_slot_counts("sonarr-4k"), (0, 3))
+                    first_hash_committed.set()
+                return True
+
+            self.drop_cache_mock.side_effect = observed_drop
+            run_result = {}
+            run_errors = []
+
+            def execute():
+                try:
+                    run_result["rc"] = importer.run(cfg)
+                except Exception as exc:
+                    run_errors.append(exc)
+
+            run_thread = threading.Thread(target=execute)
+            with (
+                mock.patch.object(importer, "fetch_history", return_value=grabs),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item),
+                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    side_effect=lambda _cfg, _ts, grab, _media, resolved_link=None: {
+                        "hash": grab.hash, "stat_string": "Torrent added",
+                    },
+                ),
+            ):
+                run_thread.start()
+                self.assertTrue(worker_poll_entered.wait(timeout=3))
+                # B has been considered by the producer, but cannot issue GET
+                # while Radarr's sole slot is occupied. The three Sonarr rows
+                # are free, yet are deliberately not borrowed.
+                self.assertFalse(second_hash_get_seen.wait(timeout=0.3))
+                allow_worker_to_finish.set()
+                self.assertTrue(first_hash_committed.wait(timeout=3))
+                run_thread.join(timeout=5)
+
+            self.assertFalse(run_thread.is_alive())
+            self.assertEqual(run_errors, [])
+            self.assertEqual(run_result.get("rc"), 0)
+            self.assertTrue(second_hash_get_seen.is_set())
+            first_drop_at = next(
+                (event for event in events if event[0] == "get" and event[1] == HASH2),
+                None,
+            )
+            self.assertIsNotNone(first_drop_at)
+            db = importer.StateDB(cfg.state_db)
+            self.assertIn(HASH1, db.all_hashes())
+            self.assertTrue(any(row["hash"] == HASH2 for row in db.pending_rows(cfg.name)))
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, 1))
+            self.assertEqual(db.verification_slot_counts("sonarr-4k"), (0, 3))
+            db.close()
 
     def test_torrserver_circuit_breaker_stops_repeated_service_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1271,28 +1882,32 @@ class BatchVerificationTests(unittest.TestCase):
             self.assertEqual(row["missing_observations"], 1)
             db.close()
 
-    def test_sliding_window_never_has_more_than_five_active_verifications(self):
+    def test_profile_in_flight_limit_never_exceeds_configured_slots(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
+            cfg = importer.replace(cfg, max_in_flight=5)
             hashes = [f"{i:040x}" for i in range(1, 8)]
             grabs = [make_grab(h, i, f"Movie {i}") for i, h in enumerate(hashes, 1)]
             calls = {h: 0 for h in hashes}
-            clock = FakeClock()
             max_active = []
+            calls_lock = threading.Lock()
 
-            original_begin = importer.StateDB.begin_verification_window
-            def tracked_begin(db, torrent_hash):
-                result = original_begin(db, torrent_hash)
-                active = db.conn.execute(
-                    "SELECT COUNT(*) FROM pending_adds "
-                    "WHERE status='pending' AND verification_started_at IS NOT NULL"
-                ).fetchone()[0]
-                max_active.append(active)
+            original_claim = importer.StateDB.claim_verification_slot
+            def tracked_claim(db, owner, torrent_hash, run_id):
+                result = original_claim(db, owner, torrent_hash, run_id)
+                row = db.conn.execute(
+                    "SELECT COUNT(*) FROM verification_slots "
+                    "WHERE instance_id=? AND status='occupied'",
+                    (owner,),
+                ).fetchone()
+                max_active.append(int(row[0]))
                 return result
 
             def get_item(_cfg, _ts, torrent_hash):
-                calls[torrent_hash] += 1
-                if calls[torrent_hash] == 1:
+                with calls_lock:
+                    calls[torrent_hash] += 1
+                    count = calls[torrent_hash]
+                if count == 1:
                     return {
                         "hash": torrent_hash, "stat": 1,
                         "stat_string": "Torrent in db",
@@ -1303,68 +1918,124 @@ class BatchVerificationTests(unittest.TestCase):
                 mock.patch.object(importer, "fetch_history", return_value=grabs),
                 mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
                 mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
-                mock.patch.object(importer.StateDB, "begin_verification_window", tracked_begin),
-                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
-                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
+                mock.patch.object(importer.StateDB, "claim_verification_slot", tracked_claim),
             ):
                 rc = importer.run(cfg)
 
             self.assertEqual(rc, 0)
-            self.assertEqual(get_mock.call_count, 14)
-            self.assertEqual(max(max_active), 5)
-            self.assertTrue(all(value == 2 for value in calls.values()))
+            self.assertGreaterEqual(get_mock.call_count, 12)
+            self.assertEqual(max(max_active), cfg.max_in_flight)
+            self.assertLessEqual(max(max_active), cfg.max_in_flight)
+            self.assertTrue(all(value >= 1 for value in calls.values()), f"calls={calls}; max_active={max_active}")
+            self.assertEqual(sum(calls.values()), get_mock.call_count)
             db = importer.StateDB(cfg.state_db)
             self.assertEqual(set(db.all_hashes()), set(hashes))
             self.assertEqual(db.pending_rows(), [])
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
             db.close()
 
-    def test_queue_deadlines_are_individual_and_do_not_extend_each_other(self):
+    def test_active_worker_polls_while_later_candidate_preparation_is_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_config(Path(tmp))
+            cfg = importer.replace(cfg, verification_timeout_sec=12)
             grabs = [
                 make_grab(HASH1, 1, "First Movie"),
                 make_grab(HASH2, 2, "Second Movie"),
             ]
-            clock = FakeClock()
-            initial_calls = {HASH1: 0, HASH2: 0}
+            calls = {HASH1: 0, HASH2: 0}
+            calls_lock = threading.Lock()
+            second_metadata_entered = threading.Event()
+            allow_second_metadata = threading.Event()
+            first_ready_and_dropped = threading.Event()
+            events = []
 
             def get_item(_cfg, _ts, torrent_hash):
-                # The second candidate enters the queue four seconds later.
-                initial_calls[torrent_hash] += 1
-                if initial_calls[torrent_hash] == 1:
-                    if torrent_hash == HASH2:
-                        clock.sleep(4.0)
-                    return {
-                        "hash": torrent_hash, "stat": 1,
-                        "stat_string": "Torrent getting info",
-                    }
-                if torrent_hash == HASH2 and clock.now >= 10.0:
+                with calls_lock:
+                    calls[torrent_hash] += 1
+                    count = calls[torrent_hash]
+                    events.append(("get", torrent_hash, time.monotonic()))
+                if count == 1:
+                    raise self.get_404(_cfg, _ts, torrent_hash)
+                if torrent_hash == HASH1 and count >= 3:
+                    return ready_record(HASH1, "First Movie")
+                if torrent_hash == HASH2 and count >= 2:
                     return ready_record(HASH2, "Second Movie")
                 return {
                     "hash": torrent_hash, "stat": 1,
                     "stat_string": "Torrent getting info",
                 }
 
+            def fetch_media(_cfg, _arr, grab):
+                if grab.hash == HASH2:
+                    second_metadata_entered.set()
+                    if not allow_second_metadata.wait(timeout=5):
+                        raise AssertionError("test did not release second candidate preparation")
+                return {"tmdbId": 123}
+
+            def observed_drop(_cfg, _ts, worker_db, torrent_hash):
+                if torrent_hash == HASH1:
+                    self.assertIsNotNone(worker_db.conn.execute(
+                        "SELECT 1 FROM torrent_file_stats WHERE hash=?", (HASH1,),
+                    ).fetchone())
+                    self.assertIsNotNone(worker_db.conn.execute(
+                        "SELECT 1 FROM imports WHERE hash=?", (HASH1,),
+                    ).fetchone())
+                    self.assertIsNone(worker_db.conn.execute(
+                        "SELECT 1 FROM pending_adds WHERE hash=?", (HASH1,),
+                    ).fetchone())
+                    slots = worker_db.verification_slot_counts(cfg.name)
+                    self.assertEqual(slots[0], 1)  # Only the second candidate owns a slot.
+                    events.append(("drop", torrent_hash, time.monotonic()))
+                    first_ready_and_dropped.set()
+                else:
+                    events.append(("drop", torrent_hash, time.monotonic()))
+                return True
+
+            self.drop_cache_mock.side_effect = observed_drop
+            original_run = importer.run
+            run_result = {}
+            run_errors = []
+
+            def run_in_thread():
+                try:
+                    run_result["rc"] = original_run(cfg)
+                except Exception as exc:
+                    run_errors.append(exc)
+
+            run_thread = threading.Thread(target=run_in_thread)
+            start = time.monotonic()
             with (
                 mock.patch.object(importer, "fetch_history", return_value=grabs),
-                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item) as get_mock,
-                mock.patch.object(importer, "fetch_media", return_value={"tmdbId": 123}),
-                mock.patch.object(importer, "add_to_torrserver") as add_mock,
-                mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
-                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
+                mock.patch.object(importer, "fetch_torrserver_item", side_effect=get_item),
+                mock.patch.object(importer, "fetch_media", side_effect=fetch_media),
+                mock.patch.object(
+                    importer, "add_to_torrserver",
+                    side_effect=lambda _cfg, _ts, grab, _media, resolved_link=None: {
+                        "hash": grab.hash, "stat_string": "Torrent added",
+                    },
+                ),
             ):
-                rc = importer.run(cfg)
+                run_thread.start()
+                self.assertTrue(second_metadata_entered.wait(timeout=3))
+                # Candidate B's metadata request is blocked. A's worker must
+                # continue polling, commit FileStats and dispatch action=drop.
+                self.assertTrue(first_ready_and_dropped.wait(timeout=3))
+                self.assertGreaterEqual(calls[HASH1], 3)
+                allow_second_metadata.set()
+                run_thread.join(timeout=5)
 
-            self.assertEqual(rc, 0)
-            add_mock.assert_not_called()
-            # First entered at t=0 and times out at t=10. The second entered
-            # at t=4, remains eligible until t=14 and succeeds after t=10.
-            self.assertEqual(clock.now, 10.0)
+            self.assertFalse(run_thread.is_alive())
+            self.assertEqual(run_errors, [])
+            self.assertEqual(run_result.get("rc"), 0)
+            self.assertLess(
+                next(t for event, h, t in events if event == "drop" and h == HASH1),
+                next(t for event, h, t in events if event == "drop" and h == HASH2),
+            )
+            self.assertGreaterEqual(calls[HASH1], 3)
             db = importer.StateDB(cfg.state_db)
-            rows = {row["hash"]: row for row in db.pending_rows()}
-            self.assertEqual(rows[HASH1]["last_status"], "verification-timeout-deferred")
-            self.assertIn(HASH2, db.all_hashes())
-            self.assertNotIn(HASH2, rows)
+            self.assertEqual(db.all_hashes(), {HASH1, HASH2})
+            self.assertEqual(db.pending_rows(), [])
+            self.assertEqual(db.verification_slot_counts(cfg.name), (0, cfg.max_in_flight))
             db.close()
 
     def test_present_file_stats_reset_consecutive_missing_observations(self):
@@ -1379,12 +2050,15 @@ class BatchVerificationTests(unittest.TestCase):
 
             incomplete = {"hash": HASH1, "stat": 1, "stat_string": "Torrent getting info"}
             clock = FakeClock()
+            def advance_wait(seconds):
+                clock.sleep(seconds)
+                return False
             with (
                 mock.patch.object(importer, "fetch_history", return_value=[grab]),
                 mock.patch.object(importer, "fetch_torrserver_item", return_value=incomplete) as get_mock,
                 mock.patch.object(importer, "add_to_torrserver") as add_mock,
                 mock.patch.object(importer.time, "monotonic", side_effect=clock.monotonic),
-                mock.patch.object(importer.time, "sleep", side_effect=clock.sleep),
+                mock.patch.object(importer.SHUTDOWN_EVENT, "wait", side_effect=advance_wait),
             ):
                 self.assertEqual(importer.run(cfg), 0)
             self.assertGreater(get_mock.call_count, 1)

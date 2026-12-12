@@ -17,7 +17,8 @@ retry_count = 2
 retry_delay = 1.0
 resolve_download_url = true
 verification_timeout_sec = 120 # Maximum in-run wait per queued hash; each hash has its own deadline.
-verification_poll_interval_sec = 3.0 # Shared carousel interval for unresolved exact-hash action=get checks.
+verification_poll_interval_sec = 3.0 # Poll interval used by each exact-hash FileStats worker.
+max_in_flight = 5 # Maximum concurrent FileStats verifications for this profile only.
 retry_backoff_sec = 60
 max_add_attempts = 3
 radarr_blocklist_enabled = true # Block terminally failed TorrServer releases through Radarr's native failed-history path.

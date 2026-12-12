@@ -15,6 +15,10 @@ import logging
 import os
 import sqlite3
 import fcntl
+import uuid
+import threading
+import queue
+import signal
 import hashlib
 import re
 import sys
@@ -28,15 +32,16 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
-VERSION = "1.4.4"
+VERSION = "1.5.0"
 DEFAULT_PAGE_SIZE = 1000
 DEFAULT_TIMEOUT = 30
-MAX_IN_FLIGHT = 5
+DEFAULT_MAX_IN_FLIGHT = 5
 MAX_VERIFICATION_ATTEMPTS = 3
 FILE_STATS_SCHEMA_VERSION = 1
 MAX_PENDING_CACHE_DROPS_PER_RUN = 5
 CACHE_DROP_RETRY_DELAY_SEC = 300
 CACHE_DROP_STALE_SEC = 900
+SHUTDOWN_EVENT = threading.Event()
 
 
 class ImporterError(RuntimeError):
@@ -140,7 +145,7 @@ class Config:
     state_db: str
     history_page_size: int = DEFAULT_PAGE_SIZE
     timeout: int = DEFAULT_TIMEOUT
-    user_agent: str = "torr-arr-importer/1.4.4"
+    user_agent: str = "torr-arr-importer/1.5.0"
     log_level: str = "INFO"
     log_file: str = ""
     retry_count: int = 2
@@ -149,6 +154,7 @@ class Config:
     lock_file: str = ""
     verification_timeout_sec: int = 120
     verification_poll_interval_sec: float = 3.0
+    max_in_flight: int = DEFAULT_MAX_IN_FLIGHT
     retry_backoff_sec: int = 60
     max_add_attempts: int = 3
     radarr_blocklist_enabled: bool = True
@@ -182,6 +188,8 @@ class Config:
             raise ValueError("verification_timeout_sec must be between 10 and 900")
         if not 0.2 <= self.verification_poll_interval_sec <= 30:
             raise ValueError("verification_poll_interval_sec must be between 0.2 and 30")
+        if self.max_in_flight < 1:
+            raise ValueError("max_in_flight must be at least 1")
         if not 1 <= self.retry_backoff_sec <= 86400:
             raise ValueError("retry_backoff_sec must be between 1 and 86400")
         if not 1 <= self.max_add_attempts <= 10:
@@ -374,26 +382,35 @@ class HttpClient:
 class StateDB:
     """Shared success history plus restart-safe state for asynchronous add attempts."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, initialize: bool = True) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Different profile services share one database. Lock before opening the
-        # connection so concurrent first-use PRAGMA/schema initialization is safe.
-        init_lock_path = self.path.with_name(self.path.name + ".init.lock")
-        with init_lock_path.open("a") as init_lock:
-            fcntl.flock(init_lock.fileno(), fcntl.LOCK_EX)
-            try:
-                self.conn = sqlite3.connect(str(self.path), timeout=30)
-                self.conn.row_factory = sqlite3.Row
-                self.conn.execute("PRAGMA journal_mode=WAL")
-                self.conn.execute("PRAGMA synchronous=NORMAL")
-                self._init()
-            except Exception:
-                if hasattr(self, "conn"):
-                    self.conn.close()
-                raise
-            finally:
-                fcntl.flock(init_lock.fileno(), fcntl.LOCK_UN)
+        if initialize:
+            # Profile runs share one database. Serialize first-use schema work.
+            init_lock_path = self.path.with_name(self.path.name + ".init.lock")
+            with init_lock_path.open("a") as init_lock:
+                fcntl.flock(init_lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    self._open_connection()
+                    self.conn.execute("PRAGMA journal_mode=WAL")
+                    self.conn.execute("PRAGMA synchronous=NORMAL")
+                    self._init()
+                except Exception:
+                    if hasattr(self, "conn"):
+                        self.conn.close()
+                    raise
+                finally:
+                    fcntl.flock(init_lock.fileno(), fcntl.LOCK_UN)
+        else:
+            # Verification workers open their own thread-affine connection.
+            # The producer has already initialized the shared schema.
+            self._open_connection()
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+
+    def _open_connection(self) -> None:
+        self.conn = sqlite3.connect(str(self.path), timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=30000")
 
     def _init(self) -> None:
         self.conn.executescript(
@@ -475,6 +492,25 @@ class StateDB:
             );
             CREATE INDEX IF NOT EXISTS idx_torrent_file_stats_cache_drop
                 ON torrent_file_stats(cache_drop_status, cache_drop_next_retry_at, captured_at);
+            CREATE TABLE IF NOT EXISTS verification_slots (
+                instance_id TEXT NOT NULL,
+                slot_no INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'free'
+                    CHECK (status IN ('free', 'occupied')),
+                torrent_hash TEXT,
+                claim_token TEXT,
+                run_id TEXT,
+                lease_started_at TEXT,
+                heartbeat_at TEXT,
+                retire_when_free INTEGER NOT NULL DEFAULT 0
+                    CHECK (retire_when_free IN (0, 1)),
+                PRIMARY KEY (instance_id, slot_no)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_verification_slots_active_hash
+                ON verification_slots(torrent_hash)
+                WHERE status = 'occupied' AND torrent_hash IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_verification_slots_owner_state
+                ON verification_slots(instance_id, status, retire_when_free, slot_no);
             CREATE TABLE IF NOT EXISTS terminal_events (
                 event_key TEXT PRIMARY KEY,
                 source TEXT NOT NULL,
@@ -1029,6 +1065,218 @@ class StateDB:
             )
         return cur.rowcount
 
+    def recover_abandoned_verification_slots(self, instance_id: str) -> int:
+        """Recover abandoned leases only after this profile acquired ProcessLock.
+
+        ProcessLock is held for the complete run. A second live process for the
+        same profile cannot enter startup reconciliation, so any occupied rows
+        owned by this profile after lock acquisition belong to an exited run.
+        """
+        owner = str(instance_id).strip()
+        if not owner:
+            raise ValueError("instance_id must not be empty")
+        now = iso_now()
+        recovered = 0
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            abandoned = self.conn.execute(
+                """SELECT slot_no, torrent_hash, retire_when_free
+                   FROM verification_slots
+                   WHERE instance_id = ? AND status = 'occupied'
+                   ORDER BY slot_no""",
+                (owner,),
+            ).fetchall()
+            for row in abandoned:
+                torrent_hash = str(row["torrent_hash"] or "")
+                if torrent_hash:
+                    self.conn.execute(
+                        """UPDATE pending_adds
+                           SET verification_started_at = NULL,
+                               last_checked_at = ?,
+                               last_status = 'verification-worker-interrupted-recovered'
+                           WHERE hash = ? AND source = ? AND status = 'pending'""",
+                        (now, torrent_hash, owner),
+                    )
+                if int(row["retire_when_free"] or 0):
+                    self.conn.execute(
+                        "DELETE FROM verification_slots WHERE instance_id = ? AND slot_no = ?",
+                        (owner, int(row["slot_no"])),
+                    )
+                else:
+                    self.conn.execute(
+                        """UPDATE verification_slots
+                           SET status = 'free', torrent_hash = NULL,
+                               claim_token = NULL, run_id = NULL,
+                               lease_started_at = NULL, heartbeat_at = NULL
+                           WHERE instance_id = ? AND slot_no = ?""",
+                        (owner, int(row["slot_no"])),
+                    )
+                recovered += 1
+            self.conn.commit()
+            return recovered
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def reconcile_verification_slots(self, instance_id: str, desired_slots: int) -> None:
+        """Resize only this profile's slot rows to its configured quota.
+
+        Occupied excess rows are marked draining and remain reserved for their
+        current worker. They are deleted only when that worker releases them.
+        """
+        owner = str(instance_id).strip()
+        desired = int(desired_slots)
+        if not owner:
+            raise ValueError("instance_id must not be empty")
+        if desired < 1:
+            raise ValueError("desired_slots must be at least 1")
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            # When a profile's quota increases, slots now inside its configured
+            # range cease to be excess; all other profile rows remain untouched.
+            self.conn.execute(
+                """UPDATE verification_slots SET retire_when_free = 0
+                   WHERE instance_id = ? AND slot_no <= ?""",
+                (owner, desired),
+            )
+            for slot_no in range(1, desired + 1):
+                self.conn.execute(
+                    """INSERT OR IGNORE INTO verification_slots
+                       (instance_id, slot_no, status, retire_when_free)
+                       VALUES (?, ?, 'free', 0)""",
+                    (owner, slot_no),
+                )
+            self.conn.execute(
+                """DELETE FROM verification_slots
+                   WHERE instance_id = ? AND slot_no > ? AND status = 'free'""",
+                (owner, desired),
+            )
+            self.conn.execute(
+                """UPDATE verification_slots SET retire_when_free = 1
+                   WHERE instance_id = ? AND slot_no > ? AND status = 'occupied'""",
+                (owner, desired),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def claim_verification_slot(
+        self, instance_id: str, torrent_hash: str, run_id: str,
+    ) -> tuple[int, str] | str:
+        """Atomically claim one free slot belonging only to instance_id.
+
+        Returns (slot_no, claim_token), 'already_claimed' for a hash active in
+        any profile, or 'no_free_slot' when this profile has no usable slot.
+        """
+        owner = str(instance_id).strip()
+        torrent_hash = str(torrent_hash).strip().lower()
+        if not owner or not torrent_hash:
+            raise ValueError("instance_id and torrent_hash must not be empty")
+
+        now = iso_now()
+        claim_token = uuid.uuid4().hex
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing_hash = self.conn.execute(
+                """SELECT instance_id, slot_no FROM verification_slots
+                   WHERE status = 'occupied' AND torrent_hash = ?""",
+                (torrent_hash,),
+            ).fetchone()
+            if existing_hash is not None:
+                self.conn.commit()
+                return "already_claimed"
+
+            free_slot = self.conn.execute(
+                """SELECT slot_no FROM verification_slots
+                   WHERE instance_id = ? AND status = 'free'
+                     AND retire_when_free = 0
+                   ORDER BY slot_no LIMIT 1""",
+                (owner,),
+            ).fetchone()
+            if free_slot is None:
+                self.conn.commit()
+                return "no_free_slot"
+
+            slot_no = int(free_slot["slot_no"])
+            cur = self.conn.execute(
+                """UPDATE verification_slots
+                   SET status = 'occupied', torrent_hash = ?, claim_token = ?,
+                       run_id = ?, lease_started_at = ?, heartbeat_at = ?
+                   WHERE instance_id = ? AND slot_no = ?
+                     AND status = 'free' AND retire_when_free = 0""",
+                (torrent_hash, claim_token, str(run_id), now, now, owner, slot_no),
+            )
+            if cur.rowcount != 1:
+                self.conn.rollback()
+                return "no_free_slot"
+            self.conn.commit()
+            return slot_no, claim_token
+        except sqlite3.IntegrityError:
+            self.conn.rollback()
+            return "already_claimed"
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def heartbeat_verification_slot(
+        self, instance_id: str, slot_no: int, claim_token: str,
+    ) -> bool:
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE verification_slots SET heartbeat_at = ?
+                   WHERE instance_id = ? AND slot_no = ?
+                     AND status = 'occupied' AND claim_token = ?""",
+                (iso_now(), instance_id, int(slot_no), claim_token),
+            )
+        return cur.rowcount == 1
+
+    def release_verification_slot(
+        self, instance_id: str, slot_no: int, claim_token: str,
+    ) -> bool:
+        """Release only a matching owned lease; delete it when draining."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                """SELECT retire_when_free FROM verification_slots
+                   WHERE instance_id = ? AND slot_no = ?
+                     AND status = 'occupied' AND claim_token = ?""",
+                (instance_id, int(slot_no), claim_token),
+            ).fetchone()
+            if row is None:
+                self.conn.commit()
+                return False
+            if int(row["retire_when_free"] or 0):
+                self.conn.execute(
+                    "DELETE FROM verification_slots WHERE instance_id = ? AND slot_no = ?",
+                    (instance_id, int(slot_no)),
+                )
+            else:
+                self.conn.execute(
+                    """UPDATE verification_slots
+                       SET status = 'free', torrent_hash = NULL, claim_token = NULL,
+                           run_id = NULL, lease_started_at = NULL, heartbeat_at = NULL
+                       WHERE instance_id = ? AND slot_no = ? AND claim_token = ?""",
+                    (instance_id, int(slot_no), claim_token),
+                )
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def verification_slot_counts(self, instance_id: str) -> tuple[int, int]:
+        """Return (occupied, available-free) counts for exactly one profile."""
+        row = self.conn.execute(
+            """SELECT
+                 SUM(CASE WHEN status = 'occupied' THEN 1 ELSE 0 END) AS occupied,
+                 SUM(CASE WHEN status = 'free' AND retire_when_free = 0 THEN 1 ELSE 0 END) AS free
+               FROM verification_slots WHERE instance_id = ?""",
+            (instance_id,),
+        ).fetchone()
+        return int(row["occupied"] or 0), int(row["free"] or 0)
+
     def begin_verification_window(self, torrent_hash: str) -> str:
         """Persist the beginning of one bounded FileStats observation window."""
         now = iso_now()
@@ -1063,7 +1311,7 @@ class StateDB:
         self, torrent_hash: str, retry_backoff_sec: int,
         max_attempts: int = MAX_VERIFICATION_ATTEMPTS,
     ) -> tuple[str, int]:
-        """Charge exactly one expired observation window and release its slot."""
+        """Charge one expired verification window; the worker then releases its slot."""
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             row = self.conn.execute(
@@ -2856,12 +3104,275 @@ def drop_torrent_cache(
 def confirm_verified_pending(
     cfg: Config, ts: HttpClient, db: StateDB,
     torrent_hash: str, record: dict[str, Any],
+    slot_state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Persist FileStats first, then immediately issue TorrServer action=drop."""
+    """Persist FileStats, release its verification slot, then issue action=drop."""
     completed = db.confirm_pending(torrent_hash, record)
-    if completed is not None:
-        drop_torrent_cache(cfg, ts, db, torrent_hash)
+    if completed is None:
+        return None
+
+    if slot_state is not None:
+        released = db.release_verification_slot(
+            cfg.name, int(slot_state["slot_no"]), str(slot_state["claim_token"]),
+        )
+        slot_state["released"] = released
+        if not released:
+            # The durable drop row remains pending and will be retried next run.
+            logging.error(
+                "VERIFY_SLOT_RELEASE_FAILED source=%s hash=%s; immediate cache drop deferred",
+                cfg.name, torrent_hash,
+            )
+            return completed
+
+    # action=drop and its retry lifecycle are deliberately outside verification
+    # slot occupancy. The FileStats/import transaction is already committed.
+    drop_torrent_cache(cfg, ts, db, torrent_hash)
     return completed
+
+
+def verification_worker(
+    cfg: Config,
+    torrent_hash: str,
+    attempt_count: int,
+    add_submitted_in_run: bool,
+    slot_no: int,
+    claim_token: str,
+    deadline: float,
+    note_torrserver_error,
+    note_torrserver_success,
+    circuit_is_open,
+    result_sink,
+) -> None:
+    """Poll one exact hash using a worker-owned SQLite connection and HTTP client."""
+    worker_db: StateDB | None = None
+    slot_released = False
+    result: dict[str, Any] = {
+        "hash": torrent_hash,
+        "status": "worker-error",
+        "attempt_count": int(attempt_count),
+        "slot_no": int(slot_no),
+        "claim_token": str(claim_token),
+        "terminal": False,
+        "slot_released": False,
+    }
+    try:
+        # This connection is created in the worker thread and never shared.
+        worker_db = StateDB(cfg.state_db, initialize=False)
+        worker_ts = HttpClient(cfg.timeout, cfg.user_agent)
+        # Match the configured verification cadence: the producer's first GET
+        # is followed by the worker's first poll after one poll interval.
+        next_poll_at = time.monotonic() + cfg.verification_poll_interval_sec
+
+        while True:
+            if SHUTDOWN_EVENT.is_set():
+                worker_db.defer_verification(
+                    torrent_hash, "verification-shutdown-deferred",
+                    "Importer received a graceful shutdown signal",
+                )
+                result["status"] = "shutdown-deferred"
+                break
+
+            if circuit_is_open():
+                worker_db.defer_verification(
+                    torrent_hash, "verification-circuit-open",
+                    "TorrServer service circuit opened after consecutive API failures",
+                )
+                result["status"] = "circuit-deferred"
+                break
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                state, attempts = worker_db.complete_verification_timeout(
+                    torrent_hash, cfg.retry_backoff_sec,
+                )
+                result["status"] = state
+                result["verification_attempts"] = attempts
+                result["terminal"] = state == "failed"
+                logging.warning(
+                    "PENDING_WAIT_TIMEOUT source=%s hash=%s timeout_sec=%d "
+                    "verification_attempts=%d/%d add_attempts=%d state=%s next_check=%s",
+                    cfg.name, torrent_hash, cfg.verification_timeout_sec, attempts,
+                    MAX_VERIFICATION_ATTEMPTS, attempt_count, state,
+                    "terminal" if state == "failed" else "next-run",
+                )
+                break
+
+            poll_delay = next_poll_at - time.monotonic()
+            if poll_delay > 0:
+                SHUTDOWN_EVENT.wait(min(poll_delay, remaining))
+                if SHUTDOWN_EVENT.is_set():
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+
+            if not worker_db.heartbeat_verification_slot(
+                cfg.name, slot_no, claim_token,
+            ):
+                # A lease token mismatch means this worker no longer owns the slot.
+                result["status"] = "slot-lease-lost"
+                logging.error(
+                    "VERIFY_SLOT_LEASE_LOST source=%s hash=%s slot=%d",
+                    cfg.name, torrent_hash, slot_no,
+                )
+                break
+
+            try:
+                details = fetch_torrserver_item(cfg, worker_ts, torrent_hash)
+                next_poll_at = time.monotonic() + cfg.verification_poll_interval_sec
+            except HttpStatusError as exc:
+                if exc.code == 404:
+                    note_torrserver_success()
+                    if add_submitted_in_run:
+                        worker_db.defer_verification(
+                            torrent_hash, "verify-get-404-after-add-in-run",
+                        )
+                        result["status"] = "missing-after-add-in-run"
+                    else:
+                        misses = worker_db.record_missing_observation(
+                            torrent_hash, str(exc),
+                        )
+                        logging.warning(
+                            "PENDING_GET_MISSING source=%s hash=%s observations=%d/2 "
+                            "add_attempts=%d",
+                            cfg.name, torrent_hash, misses, attempt_count,
+                        )
+                        if misses >= 2:
+                            state = worker_db.fail_pending(
+                                torrent_hash,
+                                "TorrServer returned HTTP 404 on two separate importer runs "
+                                "after an earlier add; the hash may have failed to initialize "
+                                "or may have been deliberately removed",
+                                cfg.max_add_attempts, cfg.retry_backoff_sec,
+                            )
+                            result["status"] = state
+                            result["terminal"] = state == "failed"
+                            logging.warning(
+                                "PENDING_MISSING_RESOLVED source=%s hash=%s state=%s attempts=%d",
+                                cfg.name, torrent_hash, state, attempt_count,
+                            )
+                        else:
+                            worker_db.defer_verification(
+                                torrent_hash, "verification-missing-deferred",
+                            )
+                            result["status"] = "missing-deferred"
+                    break
+
+                note_torrserver_error(str(exc))
+                worker_db.defer_verification(
+                    torrent_hash, "verification-service-error", str(exc),
+                )
+                result["status"] = "service-error"
+                logging.warning(
+                    "VERIFY_DEFERRED_SERVICE_ERROR source=%s hash=%s attempts_not_charged=true error=%s",
+                    cfg.name, torrent_hash, safe_notification_text(str(exc), 400),
+                )
+                break
+            except Exception as exc:
+                note_torrserver_error(str(exc))
+                worker_db.defer_verification(
+                    torrent_hash, "verification-service-error", str(exc),
+                )
+                result["status"] = "service-error"
+                logging.warning(
+                    "VERIFY_DEFERRED_SERVICE_ERROR source=%s hash=%s attempts_not_charged=true error=%s",
+                    cfg.name, torrent_hash, safe_notification_text(str(exc), 400),
+                )
+                break
+
+            note_torrserver_success()
+            evidence = verification_evidence(details)
+            if evidence:
+                completed = worker_db.confirm_pending(torrent_hash, details)
+                if completed is not None:
+                    result["status"] = "verified"
+                    # Release immediately after the DB commit and before the
+                    # cache-drop HTTP request, which is not verification work.
+                    slot_released = worker_db.release_verification_slot(
+                        cfg.name, slot_no, claim_token,
+                    )
+                    result["slot_released"] = slot_released
+                    if slot_released:
+                        drop_torrent_cache(cfg, worker_ts, worker_db, torrent_hash)
+                    else:
+                        logging.error(
+                            "VERIFY_SLOT_RELEASE_FAILED source=%s hash=%s; "
+                            "durable cache drop will be retried",
+                            cfg.name, torrent_hash,
+                        )
+                else:
+                    result["status"] = "already-resolved"
+                logging.info(
+                    "ADDED source=%s hash=%s verification=%s recovery=independent-worker",
+                    cfg.name, torrent_hash, evidence,
+                )
+                break
+
+            detail_status = torrserver_status(details)
+            problem = file_stats_problem(details)
+            worker_db.observe_pending(
+                torrent_hash, "action-get-incomplete: " + detail_status + "; " + str(problem),
+            )
+            result["status"] = "pending"
+            logging.debug(
+                "PENDING_METADATA source=%s hash=%s status=%s file_stats=%s",
+                cfg.name, torrent_hash, detail_status, problem,
+            )
+
+    except Exception as exc:
+        if result.get("status") == "verified":
+            # SQLite commit and slot release already succeeded. A cache-drop
+            # transport problem must not turn a verified import into a worker
+            # failure; its durable retry marker remains pending.
+            result["drop_error"] = str(exc)
+        else:
+            result["status"] = "worker-error"
+            result["error"] = str(exc)
+        logging.exception(
+            "VERIFY_WORKER_FAILED source=%s hash=%s error=%s",
+            cfg.name, torrent_hash, exc,
+        )
+        if worker_db is not None:
+            try:
+                worker_db.defer_verification(
+                    torrent_hash, "verification-worker-error", str(exc),
+                )
+            except Exception:
+                logging.exception(
+                    "VERIFY_WORKER_DEFER_FAILED source=%s hash=%s",
+                    cfg.name, torrent_hash,
+                )
+    finally:
+        if worker_db is not None:
+            if not slot_released:
+                try:
+                    slot_released = worker_db.release_verification_slot(
+                        cfg.name, slot_no, claim_token,
+                    )
+                    if not slot_released and result["status"] != "slot-lease-lost":
+                        logging.error(
+                            "VERIFY_SLOT_RELEASE_FAILED source=%s hash=%s slot=%d",
+                            cfg.name, torrent_hash, slot_no,
+                        )
+                except Exception as exc:
+                    result.setdefault("error", str(exc))
+                    logging.exception(
+                        "VERIFY_SLOT_RELEASE_EXCEPTION source=%s hash=%s slot=%d",
+                        cfg.name, torrent_hash, slot_no,
+                    )
+            try:
+                worker_db.close()
+            except Exception as exc:
+                result.setdefault("error", str(exc))
+                logging.exception(
+                    "VERIFY_WORKER_DB_CLOSE_FAILED source=%s hash=%s",
+                    cfg.name, torrent_hash,
+                )
+        result["slot_released"] = slot_released
+        # Always tell the producer the worker has finished. If its own DB
+        # release/close path failed, the producer can recover the owned lease
+        # after this thread has exited instead of waiting for a later run.
+        result_sink.put(result)
 
 
 def process_pending_cache_drops(
@@ -2907,10 +3418,24 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
 
     lock = ProcessLock(cfg.lock_file)
     lock.__enter__()
-    arr = HttpClient(cfg.timeout, cfg.user_agent, api_key=cfg.arr_api_key)
-    ts = HttpClient(cfg.timeout, cfg.user_agent)
-    db = StateDB(cfg.state_db)
+    arr: HttpClient | None = None
+    ts: HttpClient | None = None
+    db: StateDB | None = None
+    verification_threads: list[threading.Thread] = []
+    worker_results: queue.Queue = queue.Queue()
+    run_id = f"{os.getpid()}-{uuid.uuid4().hex}"
     try:
+        arr = HttpClient(cfg.timeout, cfg.user_agent, api_key=cfg.arr_api_key)
+        ts = HttpClient(cfg.timeout, cfg.user_agent)
+        db = StateDB(cfg.state_db)
+        if not dry_run:
+            recovered_slots = db.recover_abandoned_verification_slots(cfg.name)
+            db.reconcile_verification_slots(cfg.name, cfg.max_in_flight)
+            if recovered_slots:
+                logging.warning(
+                    "VERIFY_SLOTS_RECOVERED source=%s slots=%d attempts_not_charged=true",
+                    cfg.name, recovered_slots,
+                )
         if not dry_run:
             process_pending_cache_drops(cfg, ts, db)
         try:
@@ -2928,20 +3453,31 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
         media_cache: dict[int, dict[str, Any]] = {}
         added = failed = submitted = skipped_present = present_incomplete = 0
         torrserver_health = {"consecutive_errors": 0, "circuit_open": False}
+        torrserver_health_lock = threading.Lock()
 
         def note_torrserver_error(reason: str) -> None:
-            torrserver_health["consecutive_errors"] += 1
-            if torrserver_health["consecutive_errors"] >= 3 and not torrserver_health["circuit_open"]:
-                torrserver_health["circuit_open"] = True
+            opened = False
+            count = 0
+            with torrserver_health_lock:
+                torrserver_health["consecutive_errors"] += 1
+                count = torrserver_health["consecutive_errors"]
+                if count >= 3 and not torrserver_health["circuit_open"]:
+                    torrserver_health["circuit_open"] = True
+                    opened = True
+            if opened:
                 logging.error(
                     "TORRSERVER_CIRCUIT_OPEN source=%s consecutive_errors=%d "
                     "reason=%s; remaining candidates deferred",
-                    cfg.name, torrserver_health["consecutive_errors"],
-                    safe_notification_text(reason, 240),
+                    cfg.name, count, safe_notification_text(reason, 240),
                 )
 
         def note_torrserver_success() -> None:
-            torrserver_health["consecutive_errors"] = 0
+            with torrserver_health_lock:
+                torrserver_health["consecutive_errors"] = 0
+
+        def circuit_is_open() -> bool:
+            with torrserver_health_lock:
+                return bool(torrserver_health["circuit_open"])
 
         def media_for(grab: Grab, pending: dict[str, Any] | None = None) -> dict[str, Any]:
             media_id = grab.arr_media_id
@@ -3005,7 +3541,10 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
                     )
                 return None
 
-        def submit_add(grab: Grab, media: dict[str, Any], resolved_link: str) -> int:
+        def submit_add(
+            grab: Grab, media: dict[str, Any], resolved_link: str,
+            slot_state: dict[str, Any],
+        ) -> int:
             """Submit one add; return its attempt number when verification remains pending."""
             nonlocal submitted, added, failed
             attempt = db.start_add_attempt(
@@ -3070,7 +3609,9 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
             note_torrserver_success()
             evidence = verification_evidence(response)
             if evidence:
-                completed = confirm_verified_pending(cfg, ts, db, grab.hash, response)
+                completed = confirm_verified_pending(
+                    cfg, ts, db, grab.hash, response, slot_state=slot_state,
+                )
                 if completed is not None:
                     imported_hashes.add(grab.hash)
                     added += 1
@@ -3185,21 +3726,11 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
                 continue
             candidates.append((h, grab, None, "new-candidate"))
 
-        verification_queue: dict[str, dict[str, Any]] = {}
-        next_candidate = 0
         terminal_failure_hashes: set[str] = set()
 
-        def release_slot_for_service_error(h: str, reason: str) -> None:
-            db.defer_verification(h, "verification-service-error", reason)
-            logging.warning(
-                "VERIFY_DEFERRED_SERVICE_ERROR source=%s hash=%s attempts_not_charged=true error=%s",
-                cfg.name, h, safe_notification_text(reason, 400),
-            )
-
         def begin_window(
-            h: str, grab: Grab | None, attempt_count: int,
+            h: str, attempt_count: int, slot_state: dict[str, Any],
             *, add_submitted_in_run: bool = False,
-            missing_recorded: bool = False,
         ) -> bool:
             started_at = db.begin_verification_window(h)
             if not started_at:
@@ -3208,25 +3739,54 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
                     cfg.name, h,
                 )
                 return False
-            verification_queue[h] = {
-                "grab": grab,
-                "attempt_count": max(0, int(attempt_count)),
-                "deadline": time.monotonic() + cfg.verification_timeout_sec,
-                "missing_recorded": missing_recorded,
-                "add_submitted_in_run": add_submitted_in_run,
-                "started_at": started_at,
-            }
+            if SHUTDOWN_EVENT.is_set() or circuit_is_open():
+                db.defer_verification(
+                    h,
+                    "verification-shutdown-deferred" if SHUTDOWN_EVENT.is_set()
+                    else "verification-circuit-open",
+                    "Worker was not started because the run is stopping or the service circuit is open",
+                )
+                return False
+
+            deadline = time.monotonic() + cfg.verification_timeout_sec
+            thread = threading.Thread(
+                target=verification_worker,
+                name=f"arr2torr-verify-{cfg.name}-{h[:8]}",
+                args=(
+                    cfg, h, attempt_count, add_submitted_in_run,
+                    int(slot_state["slot_no"]), str(slot_state["claim_token"]),
+                    deadline, note_torrserver_error, note_torrserver_success,
+                    circuit_is_open, worker_results,
+                ),
+            )
+            try:
+                thread.start()
+            except Exception:
+                db.defer_verification(
+                    h, "verification-worker-start-failed",
+                    "Could not start the per-hash FileStats worker",
+                )
+                logging.exception(
+                    "VERIFY_WORKER_START_FAILED source=%s hash=%s",
+                    cfg.name, h,
+                )
+                return False
+            verification_threads.append(thread)
+            occupied, _free = db.verification_slot_counts(cfg.name)
             logging.info(
-                "VERIFY_QUEUED source=%s hash=%s add_attempts=%d verification_attempts=%d "
-                "timeout_sec=%d poll_interval_sec=%.1f active=%d/%d",
+                "VERIFY_QUEUED source=%s hash=%s add_attempts=%d "
+                "verification_attempts=%d timeout_sec=%d poll_interval_sec=%.1f "
+                "active=%d configured=%d",
                 cfg.name, h, max(0, int(attempt_count)),
                 int((pending_snapshot.get(h) or {}).get("verification_attempt_count") or 0),
                 cfg.verification_timeout_sec, cfg.verification_poll_interval_sec,
-                len(verification_queue), MAX_IN_FLIGHT,
+                occupied, cfg.max_in_flight,
             )
             return True
 
-        def start_candidate(candidate: tuple[str, Grab | None, dict[str, Any] | None, str]) -> None:
+        def start_candidate(
+            candidate: tuple[str, Grab | None, dict[str, Any] | None, str],
+        ) -> str:
             nonlocal added, failed, submitted, skipped_present, present_incomplete
             h, grab, pending, reason = candidate
             row = pending or {}
@@ -3234,307 +3794,321 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
             attempt_count = int(row.get("attempt_count") or 0)
             is_retry_add = reason == "retry-add"
 
-            if pending is None:
-                if grab is None or not db.claim_pending(
-                    grab, cfg.name, {}, cfg.verification_timeout_sec, allow_known=rebuild,
-                ):
-                    logging.info(
-                        "GET_SKIPPED source=%s hash=%s reason=shared-pending-or-import-claim",
-                        cfg.name, h,
-                    )
-                    return
-            elif is_retry_add:
-                if grab is None:
-                    logging.warning(
-                        "RETRY_SKIPPED source=%s hash=%s reason=no-current-arr-grab",
-                        cfg.name, h,
-                    )
-                    return
-                # A due retry is read-only until exact-hash GET confirms absence.
-                # Keep retry_wait unchanged if TorrServer or link preparation fails.
+            if is_retry_add and grab is None:
+                logging.warning(
+                    "RETRY_SKIPPED source=%s hash=%s reason=no-current-arr-grab",
+                    cfg.name, h,
+                )
+                return "skipped"
 
+            # A profile reserves only one of its own rows before the first exact
+            # GET. There is deliberately no shared global capacity to borrow.
+            claim = db.claim_verification_slot(cfg.name, h, run_id)
+            if claim == "already_claimed":
+                logging.info(
+                    "GET_SKIPPED source=%s hash=%s reason=hash-already-claimed",
+                    cfg.name, h,
+                )
+                return "skipped"
+            if claim == "no_free_slot":
+                occupied, _free = db.verification_slot_counts(cfg.name)
+                logging.info(
+                    "VERIFY_SLOT_QUOTA_FULL source=%s hash=%s active=%d configured=%d "
+                    "action=get-add=not-sent queued=true",
+                    cfg.name, h, occupied, cfg.max_in_flight,
+                )
+                return "no-slot"
+
+            slot_no, claim_token = claim
+            slot_state: dict[str, Any] = {
+                "slot_no": slot_no,
+                "claim_token": claim_token,
+                "released": False,
+            }
+            handed_to_worker = False
             try:
-                details = fetch_torrserver_item(cfg, ts, h)
-            except HttpStatusError as exc:
-                if exc.code == 404:
-                    note_torrserver_success()
-                    missing_guard_required = (
-                        attempt_count > 0
-                        or int(row.get("missing_observations") or 0) > 0
-                        or (
-                            state == "verification_retry_wait"
-                            and int(row.get("verification_attempt_count") or 0) > 0
-                        )
-                    )
-                    if state in {"pending", "verification_retry_wait"} and missing_guard_required:
-                        misses = db.record_missing_observation(h, str(exc))
-                        logging.warning(
-                            "PENDING_GET_MISSING source=%s hash=%s observations=%d/2 attempts=%d",
-                            cfg.name, h, misses, attempt_count,
-                        )
-                        if misses >= 2:
-                            resolved = db.fail_pending(
-                                h,
-                                "TorrServer returned HTTP 404 on two separate importer runs "
-                                "after an earlier add; the hash may have failed to initialize "
-                                "or may have been deliberately removed",
-                                cfg.max_add_attempts, cfg.retry_backoff_sec,
-                            )
-                            logging.warning(
-                                "PENDING_MISSING_RESOLVED source=%s hash=%s state=%s attempts=%d",
-                                cfg.name, h, resolved, attempt_count,
-                            )
-                            if resolved == "failed":
-                                failed += 1
-                                terminal_failure_hashes.add(h)
-                        return
-                    if grab is None:
-                        logging.warning(
-                            "PENDING_MISSING_NO_ARR_RECORD source=%s hash=%s attempts=%d",
-                            cfg.name, h, attempt_count,
-                        )
-                        return
-                    prepared = prepare_add(grab, row)
-                    if prepared is None:
-                        if pending is None:
-                            db.release_unsubmitted_claim(h)
-                        return
-                    media, resolved_link = prepared
-                    if is_retry_add and not db.claim_pending(
-                        grab, cfg.name, media, cfg.verification_timeout_sec,
-                        allow_known=rebuild,
+                # Create the shared pending claim only after an owned slot has
+                # been reserved. If the quota is full, the candidate remains
+                # purely queued and can be retried later without a stranded
+                # pending row that would look like another run's active claim.
+                if pending is None:
+                    if grab is None or not db.claim_pending(
+                        grab, cfg.name, {}, cfg.verification_timeout_sec, allow_known=rebuild,
                     ):
                         logging.info(
-                            "RETRY_SKIPPED source=%s hash=%s reason=claim-not-available",
+                            "GET_SKIPPED source=%s hash=%s reason=shared-pending-or-import-claim",
                             cfg.name, h,
                         )
-                        return
-                    db.update_pending_media(h, media)
-                    attempt = submit_add(grab, media, resolved_link)
-                    if attempt:
-                        begin_window(h, grab, attempt, add_submitted_in_run=True)
-                    elif str((db.pending_rows(source=cfg.name) and next(
-                        (r for r in db.pending_rows(source=cfg.name) if r["hash"] == h), {}
-                    ).get("status") or "")) == "failed":
-                        terminal_failure_hashes.add(h)
-                    return
-                # A non-404 read failure does not prove that the hash is absent.
-                # Keep the row unresolved, but do not spend a FileStats attempt or a slot.
-                note_torrserver_error(str(exc))
-                if state == "retry_wait":
-                    # Do not consume the add retry until an exact-hash 404 is observed.
-                    db.defer_verification(h, "retry-get-service-error", str(exc))
-                else:
-                    db.defer_verification(h, "action-get-service-error", str(exc))
-                logging.warning(
-                    "TORRSERVER_GET_FAILED source=%s hash=%s http_status=%d error=%s",
-                    cfg.name, h, exc.code, exc,
-                )
-                return
-            except Exception as exc:
-                note_torrserver_error(str(exc))
-                db.defer_verification(h, "action-get-service-error", str(exc))
-                logging.warning(
-                    "TORRSERVER_GET_FAILED source=%s hash=%s error=%s",
-                    cfg.name, h, exc,
-                )
-                return
+                        return "skipped"
 
-            note_torrserver_success()
-            evidence = verification_evidence(details)
-            if evidence:
-                completed = confirm_verified_pending(cfg, ts, db, h, details)
-                if completed is not None:
-                    imported_hashes.add(h)
-                    added += 1
-                if reason == "new-candidate":
-                    skipped_present += 1
-                logging.info(
-                    "ADDED source=%s hash=%s verification=%s recovery=action-get",
-                    cfg.name, h, evidence,
-                )
-                return
-
-            detail_status = torrserver_status(details)
-            problem = file_stats_problem(details)
-            if state in {"retry_wait", "verification_retry_wait"}:
-                db.resume_verification(h, cfg.verification_timeout_sec, detail_status)
-            else:
-                db.observe_pending(
-                    h, "action-get-incomplete: " + detail_status + "; " + str(problem),
-                )
-            if reason == "new-candidate":
-                try:
-                    media = media_for(grab) if grab is not None else {}
-                    db.update_pending_media(h, media)
-                except Exception as exc:
-                    logging.warning(
-                        "PENDING_METADATA_LOOKUP_FAILED source=%s hash=%s error=%s",
-                        cfg.name, h, exc,
-                    )
-                present_incomplete += 1
-            if begin_window(h, grab, attempt_count):
-                logging.info(
-                    "PENDING_METADATA source=%s hash=%s status=%s file_stats=%s",
-                    cfg.name, h, detail_status, problem,
-                )
-
-        def expire_window(h: str, entry: dict[str, Any]) -> None:
-            nonlocal failed
-            verification_queue.pop(h, None)
-            state, attempts = db.complete_verification_timeout(h, cfg.retry_backoff_sec)
-            logging.warning(
-                "PENDING_WAIT_TIMEOUT source=%s hash=%s timeout_sec=%d "
-                "verification_attempts=%d/%d add_attempts=%d state=%s next_check=%s",
-                cfg.name, h, cfg.verification_timeout_sec, attempts,
-                MAX_VERIFICATION_ATTEMPTS, entry["attempt_count"], state,
-                "terminal" if state == "failed" else "next-run",
-            )
-            if state == "failed":
-                failed += 1
-                terminal_failure_hashes.add(h)
-
-        while next_candidate < len(candidates) or verification_queue:
-            # Fill every free slot. Candidates that resolve immediately do not
-            # consume a slot; a sixth unresolved item is never started while five
-            # verification windows are active.
-            while (
-                len(verification_queue) < MAX_IN_FLIGHT
-                and next_candidate < len(candidates)
-                and not torrserver_health["circuit_open"]
-            ):
-                candidate = candidates[next_candidate]
-                next_candidate += 1
-                start_candidate(candidate)
-
-            if torrserver_health["circuit_open"]:
-                for pending_hash in list(verification_queue):
-                    verification_queue.pop(pending_hash, None)
+                if SHUTDOWN_EVENT.is_set():
                     db.defer_verification(
-                        pending_hash, "verification-circuit-open",
-                        "TorrServer service circuit opened after consecutive API failures",
+                        h, "verification-shutdown-deferred",
+                        "Importer received a graceful shutdown signal",
                     )
-                next_candidate = len(candidates)
-                break
+                    return "stopped"
 
-            if not verification_queue:
-                continue
-
-            now_mono = time.monotonic()
-            for h, entry in list(verification_queue.items()):
-                if now_mono >= entry["deadline"]:
-                    expire_window(h, entry)
-            if not verification_queue:
-                continue
-
-            sleep_for = min(
-                cfg.verification_poll_interval_sec,
-                max(0.0, min(float(e["deadline"]) for e in verification_queue.values()) - time.monotonic()),
-            )
-            if sleep_for > 0:
-                time.sleep(sleep_for)
-
-            # One round-robin sweep. All active entries receive exact-hash reads;
-            # every request stays bounded by the in-flight window.
-            for h in list(verification_queue):
-                entry = verification_queue.get(h)
-                if entry is None:
-                    continue
-                if time.monotonic() >= entry["deadline"]:
-                    expire_window(h, entry)
-                    continue
                 try:
                     details = fetch_torrserver_item(cfg, ts, h)
                 except HttpStatusError as exc:
                     if exc.code == 404:
                         note_torrserver_success()
-                        if entry.get("add_submitted_in_run"):
-                            logging.info(
-                                "VERIFY_GET_MISSING_AFTER_ADD_IN_RUN source=%s hash=%s "
-                                "add_attempts=%d counted=false",
-                                cfg.name, h, entry["attempt_count"],
+                        missing_guard_required = (
+                            attempt_count > 0
+                            or int(row.get("missing_observations") or 0) > 0
+                            or (
+                                state == "verification_retry_wait"
+                                and int(row.get("verification_attempt_count") or 0) > 0
                             )
-                            verification_queue.pop(h, None)
-                            db.defer_verification(h, "verify-get-404-after-add-in-run")
-                            continue
-                        misses = db.record_missing_observation(h, str(exc))
-                        logging.warning(
-                            "PENDING_GET_MISSING source=%s hash=%s observations=%d/2 "
-                            "add_attempts=%d",
-                            cfg.name, h, misses, entry["attempt_count"],
                         )
-                        if misses >= 2:
-                            state = db.fail_pending(
-                                h,
-                                "TorrServer returned HTTP 404 on two separate importer runs "
-                                "after an earlier add; the hash may have failed to initialize "
-                                "or may have been deliberately removed",
-                                cfg.max_add_attempts, cfg.retry_backoff_sec,
-                            )
-                            if state == "failed":
-                                failed += 1
-                                terminal_failure_hashes.add(h)
+                        if state in {"pending", "verification_retry_wait"} and missing_guard_required:
+                            misses = db.record_missing_observation(h, str(exc))
                             logging.warning(
-                                "PENDING_MISSING_RESOLVED source=%s hash=%s state=%s attempts=%d",
-                                cfg.name, h, state, entry["attempt_count"],
+                                "PENDING_GET_MISSING source=%s hash=%s observations=%d/2 attempts=%d",
+                                cfg.name, h, misses, attempt_count,
                             )
-                        verification_queue.pop(h, None)
-                        db.defer_verification(h, "verification-missing-deferred")
-                        continue
+                            if misses >= 2:
+                                resolved = db.fail_pending(
+                                    h,
+                                    "TorrServer returned HTTP 404 on two separate importer runs "
+                                    "after an earlier add; the hash may have failed to initialize "
+                                    "or may have been deliberately removed",
+                                    cfg.max_add_attempts, cfg.retry_backoff_sec,
+                                )
+                                logging.warning(
+                                    "PENDING_MISSING_RESOLVED source=%s hash=%s state=%s attempts=%d",
+                                    cfg.name, h, resolved, attempt_count,
+                                )
+                                if resolved == "failed":
+                                    failed += 1
+                                    terminal_failure_hashes.add(h)
+                            return "handled"
+
+                        if grab is None:
+                            logging.warning(
+                                "PENDING_MISSING_NO_ARR_RECORD source=%s hash=%s attempts=%d",
+                                cfg.name, h, attempt_count,
+                            )
+                            return "handled"
+                        prepared = prepare_add(grab, row)
+                        if prepared is None:
+                            if pending is None:
+                                db.release_unsubmitted_claim(h)
+                            return "handled"
+                        media, resolved_link = prepared
+                        if is_retry_add and not db.claim_pending(
+                            grab, cfg.name, media, cfg.verification_timeout_sec,
+                            allow_known=rebuild,
+                        ):
+                            logging.info(
+                                "RETRY_SKIPPED source=%s hash=%s reason=claim-not-available",
+                                cfg.name, h,
+                            )
+                            return "handled"
+                        if circuit_is_open() or SHUTDOWN_EVENT.is_set():
+                            db.defer_verification(
+                                h,
+                                "verification-shutdown-deferred" if SHUTDOWN_EVENT.is_set()
+                                else "verification-circuit-open",
+                            )
+                            return "handled"
+                        db.update_pending_media(h, media)
+                        attempt = submit_add(grab, media, resolved_link, slot_state)
+                        if attempt:
+                            handed_to_worker = begin_window(
+                                h, attempt, slot_state, add_submitted_in_run=True,
+                            )
+                        elif str(next(
+                            (r for r in db.pending_rows(source=cfg.name) if r["hash"] == h), {}
+                        ).get("status") or "") == "failed":
+                            terminal_failure_hashes.add(h)
+                        return "started-worker" if handed_to_worker else "handled"
+
+                    # A non-404 read failure does not prove that the hash is absent.
                     note_torrserver_error(str(exc))
-                    verification_queue.pop(h, None)
-                    release_slot_for_service_error(h, str(exc))
-                    if torrserver_health["circuit_open"]:
-                        break
-                    continue
+                    if state == "retry_wait":
+                        db.defer_verification(h, "retry-get-service-error", str(exc))
+                    else:
+                        db.defer_verification(h, "action-get-service-error", str(exc))
+                    logging.warning(
+                        "TORRSERVER_GET_FAILED source=%s hash=%s http_status=%d error=%s",
+                        cfg.name, h, exc.code, exc,
+                    )
+                    return "handled"
                 except Exception as exc:
                     note_torrserver_error(str(exc))
-                    verification_queue.pop(h, None)
-                    release_slot_for_service_error(h, str(exc))
-                    if torrserver_health["circuit_open"]:
-                        break
-                    continue
+                    db.defer_verification(h, "action-get-service-error", str(exc))
+                    logging.warning(
+                        "TORRSERVER_GET_FAILED source=%s hash=%s error=%s",
+                        cfg.name, h, exc,
+                    )
+                    return "handled"
 
                 note_torrserver_success()
                 evidence = verification_evidence(details)
                 if evidence:
-                    completed = confirm_verified_pending(cfg, ts, db, h, details)
+                    completed = confirm_verified_pending(
+                        cfg, ts, db, h, details, slot_state=slot_state,
+                    )
                     if completed is not None:
                         imported_hashes.add(h)
                         added += 1
+                    if reason == "new-candidate":
+                        skipped_present += 1
                     logging.info(
-                        "ADDED source=%s hash=%s verification=%s recovery=action-get-in-run",
+                        "ADDED source=%s hash=%s verification=%s recovery=action-get",
                         cfg.name, h, evidence,
                     )
-                    verification_queue.pop(h, None)
-                    continue
+                    return "handled"
 
                 detail_status = torrserver_status(details)
                 problem = file_stats_problem(details)
-                db.observe_pending(
-                    h, "action-get-incomplete: " + detail_status + "; " + str(problem),
-                )
-                logging.debug(
-                    "PENDING_METADATA source=%s hash=%s status=%s file_stats=%s",
-                    cfg.name, h, detail_status, problem,
-                )
-                if time.monotonic() >= entry["deadline"]:
-                    expire_window(h, entry)
-
-            logging.info(
-                "VERIFY_WINDOW_PROGRESS source=%s active=%d/%d remaining_candidates=%d",
-                cfg.name, len(verification_queue), MAX_IN_FLIGHT,
-                len(candidates) - next_candidate,
-            )
-            if torrserver_health["circuit_open"]:
-                for pending_hash in list(verification_queue):
-                    verification_queue.pop(pending_hash, None)
-                    db.defer_verification(
-                        pending_hash, "verification-circuit-open",
-                        "TorrServer service circuit opened after consecutive API failures",
+                if state in {"retry_wait", "verification_retry_wait"}:
+                    db.resume_verification(h, cfg.verification_timeout_sec, detail_status)
+                else:
+                    db.observe_pending(
+                        h, "action-get-incomplete: " + detail_status + "; " + str(problem),
                     )
-                next_candidate = len(candidates)
+                if reason == "new-candidate":
+                    try:
+                        media = media_for(grab) if grab is not None else {}
+                        db.update_pending_media(h, media)
+                    except Exception as exc:
+                        logging.warning(
+                            "PENDING_METADATA_LOOKUP_FAILED source=%s hash=%s error=%s",
+                            cfg.name, h, exc,
+                        )
+                    present_incomplete += 1
+
+                handed_to_worker = begin_window(h, attempt_count, slot_state)
+                if handed_to_worker:
+                    logging.info(
+                        "PENDING_METADATA source=%s hash=%s status=%s file_stats=%s",
+                        cfg.name, h, detail_status, problem,
+                    )
+                    return "started-worker"
+                return "handled"
+            finally:
+                # A started worker owns the slot. Every other outcome releases
+                # it here, including preparation, API and immediate-success paths.
+                if not handed_to_worker and not slot_state["released"]:
+                    try:
+                        slot_state["released"] = db.release_verification_slot(
+                            cfg.name, slot_no, claim_token,
+                        )
+                    except Exception:
+                        logging.exception(
+                            "VERIFY_SLOT_RELEASE_EXCEPTION source=%s hash=%s slot=%d",
+                            cfg.name, h, slot_no,
+                        )
+
+        def collect_worker_results() -> None:
+            """Collect completed workers and recover any lease they could not release."""
+            nonlocal added, failed
+            while True:
+                try:
+                    result = worker_results.get_nowait()
+                except queue.Empty:
+                    break
+                h = str(result.get("hash") or "")
+                if result.get("status") == "verified":
+                    imported_hashes.add(h)
+                    added += 1
+                if result.get("terminal"):
+                    failed += 1
+                    terminal_failure_hashes.add(h)
+
+                if not result.get("slot_released") and result.get("status") != "slot-lease-lost":
+                    # Worker DB open/close can fail. Retry cleanup only after its
+                    # thread has exited, using the producer's own connection.
+                    try:
+                        db.defer_verification(
+                            h, "verification-worker-state-unavailable",
+                            str(result.get("error") or "Worker did not release its lease"),
+                        )
+                        db.release_verification_slot(
+                            cfg.name, int(result["slot_no"]), str(result["claim_token"]),
+                        )
+                        result["slot_released"] = True
+                    except Exception:
+                        logging.exception(
+                            "VERIFY_WORKER_FALLBACK_RELEASE_FAILED source=%s hash=%s",
+                            cfg.name, h,
+                        )
+                logging.info(
+                    "VERIFY_WORKER_FINISHED source=%s hash=%s result=%s slot_released=%s",
+                    cfg.name, h, result.get("status"), bool(result.get("slot_released")),
+                )
+
+        def wait_for_own_slot() -> bool:
+            """Wait while this profile's workers run; never borrow foreign slots."""
+            while not SHUTDOWN_EVENT.is_set() and not circuit_is_open():
+                # Results are queued only after a worker has closed its own
+                # SQLite connection. Collect them even while other workers
+                # remain active, so one worker setup failure does not hold an
+                # otherwise free profile slot until every other hash completes.
+                collect_worker_results()
+                occupied, free = db.verification_slot_counts(cfg.name)
+                if free > 0:
+                    return True
+                if occupied == 0:
+                    # No owned worker can release capacity (for example, all
+                    # remaining rows are draining); leave work for the next run.
+                    return False
+                if not any(worker.is_alive() for worker in verification_threads):
+                    # Every worker thread has exited. Any remaining occupied
+                    # own-profile row is an orphan: recover it while this run
+                    # still holds the profile ProcessLock.
+                    for worker in verification_threads:
+                        worker.join()
+                    collect_worker_results()
+                    orphaned = db.recover_abandoned_verification_slots(cfg.name)
+                    if orphaned:
+                        logging.error(
+                            "VERIFY_ORPHANED_SLOTS_RECOVERED source=%s slots=%d "
+                            "attempts_not_charged=true",
+                            cfg.name, orphaned,
+                        )
+                    occupied, free = db.verification_slot_counts(cfg.name)
+                    return free > 0
+                logging.debug(
+                    "VERIFY_SLOT_WAIT source=%s active=%d configured=%d",
+                    cfg.name, occupied, cfg.max_in_flight,
+                )
+                SHUTDOWN_EVENT.wait(0.1)
+            return False
+
+        # Producer and per-hash workers are independent. Blocking preparation
+        # of candidate B cannot delay workers already polling candidate A.
+        for candidate in candidates:
+            if SHUTDOWN_EVENT.is_set() or circuit_is_open():
                 break
+            while True:
+                started_candidate = start_candidate(candidate)
+                if started_candidate != "no-slot":
+                    break
+                if not wait_for_own_slot():
+                    break
+            if started_candidate == "no-slot":
+                # This candidate remains queued/unsubmitted; no initial GET/ADD
+                # is sent until one of this profile's own slots becomes free.
+                break
+
+        # Do not release the profile ProcessLock while any worker is alive.
+        for worker in verification_threads:
+            worker.join()
+
+        collect_worker_results()
+        # Last safety net for a worker that exited without publishing a result.
+        # All worker threads are joined, and ProcessLock is still held; recovery
+        # is restricted to this profile's own occupied slot rows.
+        orphaned_slots = db.recover_abandoned_verification_slots(cfg.name)
+        if orphaned_slots:
+            logging.error(
+                "VERIFY_ORPHANED_SLOTS_RECOVERED source=%s slots=%d "
+                "attempts_not_charged=true",
+                cfg.name, orphaned_slots,
+            )
 
         if terminal_failure_hashes:
             logging.warning(
@@ -3567,7 +4141,13 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
         )
         return 0 if failed == 0 else 1
     finally:
-        db.close()
+        if any(worker.is_alive() for worker in verification_threads):
+            SHUTDOWN_EVENT.set()
+        for worker in verification_threads:
+            worker.join()
+        SHUTDOWN_EVENT.clear()
+        if db is not None:
+            db.close()
         lock.__exit__(None, None, None)
 
 def load_toml(path: str) -> dict[str, Any]:
@@ -3593,7 +4173,7 @@ def config_from_file(path: str) -> Config:
         state_db=str(raw.get("state_db", "/var/lib/torr-arr-importer/state.db")),
         history_page_size=int(raw.get("history_page_size", DEFAULT_PAGE_SIZE)),
         timeout=int(raw.get("timeout", DEFAULT_TIMEOUT)),
-        user_agent=str(raw.get("user_agent", "torr-arr-importer/1.4.4")),
+        user_agent=str(raw.get("user_agent", "torr-arr-importer/1.5.0")),
         log_level=str(raw.get("log_level", "INFO")).upper(),
         log_file=str(raw.get("log_file", "")),
         retry_count=int(raw.get("retry_count", 2)),
@@ -3602,6 +4182,7 @@ def config_from_file(path: str) -> Config:
         lock_file=str(raw.get("lock_file", "")),
         verification_timeout_sec=int(raw.get("verification_timeout_sec", 120)),
         verification_poll_interval_sec=float(raw.get("verification_poll_interval_sec", 3.0)),
+        max_in_flight=int(raw.get("max_in_flight", DEFAULT_MAX_IN_FLIGHT)),
         retry_backoff_sec=int(raw.get("retry_backoff_sec", 60)),
         max_add_attempts=int(raw.get("max_add_attempts", 3)),
         radarr_blocklist_enabled=bool(raw.get("radarr_blocklist_enabled", True)),
@@ -3646,7 +4227,27 @@ def main(argv: list[str] | None = None) -> int:
             file_handler = logging.FileHandler(cfg.log_file, encoding="utf-8")
             file_handler.setFormatter(formatter)
             root.addHandler(file_handler)
-        return run(cfg, rebuild=args.rebuild, dry_run=args.dry_run, retry_failed=args.retry_failed)
+
+        # A systemd stop sends SIGTERM. Let the run stop candidate production,
+        # signal workers through SHUTDOWN_EVENT, and join them before releasing
+        # its profile lock.
+        SHUTDOWN_EVENT.clear()
+        previous_handlers = {}
+        def request_graceful_shutdown(signum, _frame):
+            logging.warning(
+                "SHUTDOWN_REQUESTED source=%s signal=%s; active workers will defer safely",
+                cfg.name, signum,
+            )
+            SHUTDOWN_EVENT.set()
+
+        try:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, request_graceful_shutdown)
+            return run(cfg, rebuild=args.rebuild, dry_run=args.dry_run, retry_failed=args.retry_failed)
+        finally:
+            for sig, previous in previous_handlers.items():
+                signal.signal(sig, previous)
     except Exception as exc:
         logging.basicConfig(level=logging.ERROR, format="%(asctime)s %(levelname)s %(message)s")
         logging.exception("FATAL error=%s", exc)
