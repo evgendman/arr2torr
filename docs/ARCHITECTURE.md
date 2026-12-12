@@ -1,6 +1,6 @@
 # Architecture and state model
 
-This document describes the **v1.4.3 runtime** on MINI-Ubuntu, built on the v1.4.2 bounded verification queue. Version 1.4.3 is installed at `/opt/torr-arr-importer/importer.py`; SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. Tag-specific GitHub Actions [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed on Python 3.11, 3.12 and 3.14 with 77 tests per job, compilation and exact tag/version check. All four Radarr/Sonarr 1080p/4K profiles completed production runs on 2026-12-10; all four timers are enabled and scheduled. The shared production SQLite integrity check returned `ok` (imports=3746; pending_adds=1148, all terminal `failed`; terminal_events=2). PR #8 was merged into `main` on 2026-12-10 (merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`). Annotated tag `v1.4.3` points to commit `759ca9cb18ca35a2a25da2719fb7484f7128457a`; tag-specific CI [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed. Stable GitHub Release [torr-arr-importer v1.4.3](https://github.com/evgendman/arr2torr/releases/tag/v1.4.3) was published on 2026-12-10.
+This document describes the v1.4.4 release candidate and its additive state model. The production deployment baseline on MINI-Ubuntu remains v1.4.3 until pre-upgrade backups are verified. The v1.4.3 runtime/CI/production record is retained below as historical baseline: SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`, 77 tests passed on Python 3.11/3.12/3.14, 3,746 imports, 1,148 terminal failed rows and no active pending rows.
 
 ## 1. Source of truth
 
@@ -9,9 +9,12 @@ The importer reads the available history in one configured Radarr or Sonarr inst
 The shared SQLite database records two durable facts:
 
 - `imports`: hashes previously confirmed with usable `FileStats`, including hashes deliberately removed by the user after confirmation;
-- `pending_adds`: hashes whose existence/readiness is still unresolved, including the number of actual `add` submissions and their retry state.
+- `pending_adds`: hashes whose existence/readiness is still unresolved, including the number of actual `add` submissions and their retry state;
+- `torrent_file_stats` (v1.4.4): exact, validated FileStats snapshots plus checksum and durable `action=drop` retry state.
 
-The importer does not maintain or fetch a full inventory of TorrServer. It asks TorrServer only about specific new or unresolved hashes. If Arr history and SQLite contain no work requiring observation, the run makes no TorrServer API request.
+For each newly verified hash, v1.4.4 writes `torrent_file_stats`, inserts the successful `imports` row and removes its pending row in one SQLite transaction. Only after commit does it request TorrServer `action=drop`. The stored file list is in the original TorrServer FileStats order; that order is consumed by Kodi/Elementum `oindex`. The database table does not store a playback URL or mutable TorrServer metadata.
+
+The importer does not maintain or fetch a full inventory of TorrServer. It asks TorrServer only about specific new or unresolved hashes. If Arr history and SQLite contain no work requiring observation or due cache-drop retries, the run makes no TorrServer API request.
 
 The practical retention boundary remains Arr history itself: a Grab no longer present in the source history cannot be newly rediscovered from that source alone.
 
@@ -58,13 +61,15 @@ The importer does not call `POST /torrents {"action":"list"}` in ordinary proces
 
 This request is made only for a new Arr hash or a hash that remains in a non-terminal pending state. Before the first get, the importer atomically claims the hash in the shared SQLite database. A competing Arr instance therefore skips the hash instead of issuing a duplicate get or add.
 
-The v1.4.2/v1.4.3 implementation uses a **sliding verification window capped at five in-flight hashes per importer instance**. Existing eligible pending hashes are considered before new candidates. When a hash is confirmed, terminally failed, or deferred after its bounded observation window, its slot is released and the next eligible hash can enter; the importer does not build an unbounded in-memory queue and wait for it serially. The cap is per instance, so four concurrent instances can have up to 20 in-flight hashes in aggregate. The shared SQLite claim prevents duplicate work on the same hash across instances.
+The v1.4.2/v1.4.3 design, retained by v1.4.4, uses a **sliding verification window capped at five in-flight hashes per importer instance**. Existing eligible pending hashes are considered before new candidates. When a hash is confirmed, terminally failed, or deferred after its bounded observation window, its slot is released and the next eligible hash can enter; the importer does not build an unbounded in-memory queue and wait for it serially. The cap is per instance, so four concurrent instances can have up to 20 in-flight hashes in aggregate. The shared SQLite claim prevents duplicate work on the same hash across instances.
 
 Each in-flight hash is polled by exact-hash `action=get` at the configured interval. Each hash has its own `verification_timeout_sec` deadline (default 120 seconds), measured from entry into active verification. A timeout ends that hash's current observation window and releases its slot; it does not block the rest of the queue.
 
 Relevant outcomes:
 
-- **Usable FileStats:** record the hash in shared `imports` and remove its pending row.
+- **Usable FileStats:** persist the exact ordered file list and its SHA-256 in `torrent_file_stats`, promote the hash into shared `imports` and remove its pending row in one transaction; after commit, send `action=drop`.
+- **Drop accepted:** mark the file-stat row `cache_drop_status = 'dropped'`; TorrServer database membership is retained.
+- **Drop fails or the process is interrupted:** leave a durable pending/in-progress marker. Later importer runs retry at most five due or stale drops; failed retries are delayed five minutes.
 - **Object exists but FileStats are incomplete:** retain the row and continue polling within the bounded window; do not submit a duplicate add.
 - **Verification window expires:** increment the separate `verification_attempt_count` once for the window. Attempts one and two enter `verification_retry_wait` for a later run of the owning instance; the third exhausted window becomes terminal `failed`.
 - **HTTP 404 for a new candidate:** prepare media/link data, atomically claim the hash, then submit one `action=add`.

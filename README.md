@@ -4,7 +4,7 @@
 
 arr2torr is the project and documentation home for **torr-arr-importer**, a polling service that transfers releases selected with **Grab** in Radarr or Sonarr directly to the TorrServer API. It is intended for a media workflow where the user wants to start streaming from TorrServer, then expose those streams to a media library through STRM files or another integration.
 
-**Current deployment (2026-12-10): torr-arr-importer v1.4.3 is installed and production-validated on MINI-Ubuntu.** Installed file: `/opt/torr-arr-importer/importer.py`; SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. The post-merge [run #188](https://github.com/evgendman/arr2torr/actions/runs/48569188159) and tag-specific release validation [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed compilation, all 77 tests and version check on Python 3.11, 3.12 and 3.14. All four Radarr/Sonarr 1080p/4K timers are enabled and scheduled. The final shared database check returned `integrity_check=ok` with 3,746 confirmed imports and 1,148 terminal `failed` rows; there are no active `pending` rows. The complete validation record is in [ROADMAP.md](ROADMAP.md).
+**Production baseline (2026-12-12): torr-arr-importer v1.4.3 remains installed on MINI-Ubuntu** at `/opt/torr-arr-importer/importer.py`; SHA-256 `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. All four Radarr/Sonarr 1080p/4K timers are enabled. The last verified shared database state was `integrity_check=ok`, 3,746 confirmed imports and 1,148 terminal `failed` rows; there were no active `pending` rows. **v1.4.4 adds persistent FileStats storage and post-persistence TorrServer cache release. It is being prepared for rollout; production replacement and SQLite migration are deliberately held until the current executable and database have been backed up.** See [ROADMAP.md](ROADMAP.md).
 
 ## Why this exists
 
@@ -61,6 +61,8 @@ With the usual five-minute timer, a successfully grabbed release is normally tra
 - Adds the torrent through TorrServer's /torrents API, including the Arr title, media category and a safe subset of Arr metadata in data.
 - Uses one shared SQLite database across all importer instances for verified imports and restart-safe pending attempts.
 - Requires usable `FileStats` for the exact hash before recording a successful import; an HTTP acknowledgement or status string alone is not success.
+- In v1.4.4, persists the validated file inventory in a dedicated `torrent_file_stats` table in the shared SQLite database before issuing TorrServer `action=drop`; the TorrServer database record is retained.
+- Keeps drop attempts in a durable retry queue. A failed or interrupted drop is retried in a later importer run; only five due drops are retried per invocation.
 - Atomically claims new hashes in shared SQLite and checks only relevant exact hashes with TorrServer `action=get`; ordinary and rebuild processing do not call `action=list`.
 - Uses a sliding verification window of at most five in-flight hashes per importer instance, shared by due pending items and new candidates. A freed slot is immediately reused; a slow hash does not hold up the remaining queue.
 - Gives each hash its own `verification_timeout_sec` deadline (default 120 seconds). The first two expired windows enter `verification_retry_wait`; the third becomes terminal `failed`. Read-only GET polls do not consume add attempts.
@@ -72,7 +74,7 @@ With the usual five-minute timer, a successfully grabbed release is normally tra
 - Uses separate per-instance configuration and lock files, while sharing the import-history database.
 - Redacts API-key-like URL parameters from logs and exceptions.
 
-## Asynchronous add verification and bounded retries (v1.4.3)
+## Asynchronous add verification, FileStats persistence and cache release (v1.4.4)
 
 TorrServer may acknowledge an add request before metadata acquisition completes. The immediate response is inspected, but only a validated, non-empty `FileStats` structure for the exact expected infohash can confirm success. An HTTP 200 response, an echoed hash, or a status such as `Torrent added`, `Torrent working` or `Torrent in db` is not sufficient.
 
@@ -84,7 +86,9 @@ A present-but-incomplete object is never blindly re-added. In TorrServer MatriX.
 
 Network, authorization, configuration and service-wide errors are not evidence that a selected release is defective. They do not consume add or verification attempts; after three consecutive TorrServer API errors in one run, the circuit breaker defers remaining work until a later run. A process interruption also does not charge a verification attempt for an unfinished window.
 
-Only usable, non-empty `FileStats` for the exact hash can create a successful-import record. Entries must have positive unique file IDs and unique safe relative paths. Confirmed hashes are not queried again during ordinary runs, preserving the safeguard against resurrecting torrents deliberately removed by the user. `--rebuild` remains the explicit operator-controlled exception.
+Only usable, non-empty `FileStats` for the exact hash can create a successful-import record. Entries must have positive unique file IDs and unique safe relative paths. In v1.4.4 the normalized file list (ID, path, length; original array order preserved) and SHA-256 are committed to `torrent_file_stats` in the same SQLite transaction that promotes the hash to `imports`. Only after that commit does arr2torr send an unconditional TorrServer `action=drop`. Drop status and retry metadata are stored with the FileStats row; a failed/ambiguous request or interrupted process is retried later, in batches of at most five. `action=drop` closes the active runtime object but does not delete the saved TorrServer DB record; it can interrupt a playback session already using that object.
+
+Existing `imports` rows are not backfilled and are not bulk-reactivated during migration. The new table is populated only when this version actually observes and validates FileStats. Confirmed hashes are not queried again during ordinary runs, preserving the safeguard against resurrecting torrents deliberately removed by the user. `--rebuild` remains the explicit operator-controlled exception.
 
 ## Final-failure Apprise notifications (introduced in v1.3.2; retained in v1.4.3)
 
@@ -153,7 +157,7 @@ The configured target_quality is stored as descriptive metadata from the source 
 
 ## How candidates are selected
 
-The v1.4.3 importer does not read a full TorrServer inventory to construct candidates. It uses Arr history and the shared SQLite state.
+The v1.4.4 importer does not read a full TorrServer inventory to construct candidates. It uses Arr history and the shared SQLite state.
 
 For one configured Arr instance, define:
 

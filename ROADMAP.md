@@ -1,5 +1,51 @@
 # Roadmap
 
+## v1.4.4 — FileStats persistence and unconditional TorrServer runtime-cache release
+
+**Status: implementation and local tests are complete in the release candidate branch; production deployment is pending pre-upgrade backups.** The installed MINI-Ubuntu baseline remains v1.4.3. No production code, timers or SQLite state have been changed by preparing this candidate.
+
+### Motivation
+
+arr2torr currently validates that TorrServer can expose usable FileStats, then discards the actual file list. Its successful-import history stores only the hash and Arr identity metadata. A later torr2strm run may therefore need to activate the same TorrServer torrent again just to retrieve the file inventory.
+
+v1.4.4 retains the exact validated file inventory in arr2torr's own shared SQLite database. This creates a future read-only data source for torr2strm without requiring a TorrServer fork or a running Adapter service.
+
+### Implemented behavior
+
+- Add the `torrent_file_stats` table without replacing or rebuilding the existing database.
+- Store one row per verified infohash: schema version, JSON file list, SHA-256, capture timestamp, and drop lifecycle fields.
+- Preserve the original FileStats array order. This matters because Kodi/Elementum's `oindex` uses the source FileStats order.
+- Commit the FileStats row, successful `imports` history and pending-row deletion in one SQLite transaction.
+- Send `POST /torrents { "action": "drop", "hash": ... }` only after that transaction commits. The operation is unconditional for each newly verified FileStats result.
+- Treat a failed/ambiguous drop as retryable. Each profile invocation processes at most five due/stale drops; retries are delayed five minutes. A 15-minute in-progress lease permits recovery after process interruption and prevents concurrent profiles from sending the same drop. Re-verification preserves an already active lease, rather than stealing it.
+- Keep `action=drop` distinct from `action=rem`: the TorrServer database membership record is retained.
+- Do not backfill existing `imports` rows. Migration does not call TorrServer, enumerate its inventory, or reactivate any hash.
+- Keep all v1.4.3 add/verification semantics and profile configs unchanged.
+
+### SQLite contract for a future torr2strm reader
+
+The new table is intentionally independent from the import-history table. A future torr2strm option may name the existing arr2torr database path and perform read-only lookups by canonical lowercase infohash. It must validate `schema_version`, JSON structure and `files_sha256`. When the path is unset, the database/table/row is unavailable, or a record fails validation, torr2strm must continue through its existing source-cache and TorrServer acquisition path. Manual TorrServer additions and legacy imports therefore remain supported.
+
+### Validation completed locally
+
+- [x] Python compilation.
+- [x] 89 unit tests on Python 3.14.
+- [x] Additive migration test preserving old imports and pending rows.
+- [x] Ordered FileStats persistence and checksum test.
+- [x] Exact-hash and unsafe-path rejection tests.
+- [x] Transaction-order test proving SQLite commit precedes HTTP drop.
+- [x] Exclusive drop claim, durable error retry and interrupted-lease recovery tests.
+- [x] Integration tests for immediate-add, subsequent-get and shared-carousel success paths.
+- [x] `git diff --check`.
+
+### Deployment gate
+
+Before replacing the production executable, create and verify:
+1. a copy of `/opt/torr-arr-importer/importer.py`;
+2. a transactionally consistent SQLite backup of `/var/lib/torr-arr-importer/state.db`, including integrity check and file hashes.
+
+Only after both backups are verified should v1.4.4 be installed and its additive migration be allowed to run. The first upgraded successful FileStats observations will populate the new table; old imports remain untouched. No rebuild or timer reset is required.
+
 ## v1.4.3 — Prowlarr proxy URL normalization (installed, production-validated and released; 2026-12-10)
 
 **Status: v1.4.3 is installed at `/opt/torr-arr-importer/importer.py` on MINI-Ubuntu and passed production validation on 2026-12-10. The installed file SHA-256 is `c0cc8c376e71538870740d58fdb99326dd157bca0836aaa30ca1b4c7aed0b347`. PR #8 was merged into `main` as merge commit `d77a335e11544d6918ce8a2a5d8315729916c11f`. Annotated tag [`v1.4.3`](https://github.com/evgendman/arr2torr/releases/tag/v1.4.3) points to release commit `759ca9cb18ca35a2a25da2719fb7484f7128457a`. Tag-specific GitHub Actions [run #198](https://github.com/evgendman/arr2torr/actions/runs/48575060570) passed on Python 3.11, 3.12 and 3.14; all 77 tests, compilation and the tag-to-`VERSION` check succeeded. Stable GitHub Release [torr-arr-importer v1.4.3](https://github.com/evgendman/arr2torr/releases/tag/v1.4.3) was published on 2026-12-10. Future `v*` tags trigger the same test matrix and stable release publication after all tests pass.**
@@ -168,7 +214,7 @@ The earlier v1.4.0 draft on `feature/nonblocking-hash-get-v1.4.0` passed its ori
 - --dry-run and --rebuild.
 - Protection against automatic re-adding after a user removes a known imported torrent from TorrServer.
 - Useful current summary logs (`HISTORY`, `HASH_SYNC`, `VERIFY_WINDOW_PROGRESS`, `ADD_ACCEPTED_PENDING`, `ADDED`, `TERMINAL_RELEASE_FAILURES`, `DONE`); the old full `SNAPSHOT` inventory stage is no longer used.
-- Bounded FileStats verification with a five-slot sliding window per importer instance; independent add and verification counters; exact-hash `action=get`; per-hash deadlines; restart recovery; and a three-error service circuit breaker. Current v1.4.2/v1.4.3 implementation and production validation are recorded at the top of this roadmap. The 32 historical v1.3.3 rows are intentionally retained as legacy history, and downstream end-to-end processing was separately validated on 2026-10-21; neither is an open release item.
+- Bounded FileStats verification with a five-slot sliding window per importer instance; independent add and verification counters; exact-hash `action=get`; per-hash deadlines; restart recovery; and a three-error service circuit breaker. The five-slot verification behavior is retained by v1.4.4; its FileStats persistence and cache-drop behavior are recorded at the top of this roadmap. The 32 historical v1.3.3 rows are intentionally retained as legacy history, and downstream end-to-end processing was separately validated on 2026-10-21; neither is an open release item.
 - Atomic pending claims across Arr instances, persistent retry state, bounded exponential backoff and explicit --retry-failed recovery.
 - Terminal-only grouped critical Apprise messages with persistent delivery retry state, independent of TorrServer retry state.
 - Optional Seerr Watchlist tracking for terminal transfer failures.

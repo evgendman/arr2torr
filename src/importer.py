@@ -28,11 +28,15 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 DEFAULT_PAGE_SIZE = 1000
 DEFAULT_TIMEOUT = 30
 MAX_IN_FLIGHT = 5
 MAX_VERIFICATION_ATTEMPTS = 3
+FILE_STATS_SCHEMA_VERSION = 1
+MAX_PENDING_CACHE_DROPS_PER_RUN = 5
+CACHE_DROP_RETRY_DELAY_SEC = 300
+CACHE_DROP_STALE_SEC = 900
 
 
 class ImporterError(RuntimeError):
@@ -136,7 +140,7 @@ class Config:
     state_db: str
     history_page_size: int = DEFAULT_PAGE_SIZE
     timeout: int = DEFAULT_TIMEOUT
-    user_agent: str = "torr-arr-importer/1.4.3"
+    user_agent: str = "torr-arr-importer/1.4.4"
     log_level: str = "INFO"
     log_file: str = ""
     retry_count: int = 2
@@ -455,6 +459,22 @@ class StateDB:
                 fingerprint TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS torrent_file_stats (
+                hash TEXT PRIMARY KEY,
+                schema_version INTEGER NOT NULL,
+                files_json TEXT NOT NULL,
+                files_sha256 TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                cache_drop_status TEXT NOT NULL DEFAULT 'pending',
+                cache_drop_attempt_count INTEGER NOT NULL DEFAULT 0,
+                cache_drop_started_at TEXT,
+                cache_drop_last_attempt_at TEXT,
+                cache_drop_next_retry_at TEXT,
+                cache_drop_last_error TEXT,
+                cache_dropped_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_torrent_file_stats_cache_drop
+                ON torrent_file_stats(cache_drop_status, cache_drop_next_retry_at, captured_at);
             CREATE TABLE IF NOT EXISTS terminal_events (
                 event_key TEXT PRIMARY KEY,
                 source TEXT NOT NULL,
@@ -1106,15 +1126,70 @@ class StateDB:
                 (iso_now(), reason[:1000], torrent_hash),
             )
 
-    def confirm_pending(self, torrent_hash: str) -> dict[str, Any] | None:
-        """Atomically promote a verified pending attempt into successful import history."""
-        row = self.conn.execute(
-            "SELECT * FROM pending_adds WHERE hash = ?", (torrent_hash,)
-        ).fetchone()
-        if row is None:
-            return None
-        value = dict(row)
-        with self.conn:
+    def confirm_pending(
+        self, torrent_hash: str, record: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Persist validated FileStats and promote the pending hash atomically.
+
+        The FileStats row is committed before the caller can issue action=drop.
+        If serialization or SQLite persistence fails, the transaction rolls back
+        and the pending row remains available for a later verification run.
+        """
+        files = normalized_file_stats(record, torrent_hash)
+        files_json = json.dumps(
+            files, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+        files_sha256 = hashlib.sha256(files_json.encode("utf-8")).hexdigest()
+        captured_at = iso_now()
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT * FROM pending_adds WHERE hash = ?", (torrent_hash,)
+            ).fetchone()
+            if row is None:
+                self.conn.rollback()
+                return None
+            value = dict(row)
+
+            self.conn.execute(
+                """
+                INSERT INTO torrent_file_stats
+                  (hash, schema_version, files_json, files_sha256, captured_at,
+                   cache_drop_status, cache_drop_attempt_count, cache_drop_started_at,
+                   cache_drop_last_attempt_at, cache_drop_next_retry_at,
+                   cache_drop_last_error, cache_dropped_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, NULL, NULL, NULL)
+                ON CONFLICT(hash) DO UPDATE SET
+                    schema_version = excluded.schema_version,
+                    files_json = excluded.files_json,
+                    files_sha256 = excluded.files_sha256,
+                    captured_at = excluded.captured_at,
+                    cache_drop_status = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN 'in_progress' ELSE 'pending' END,
+                    cache_drop_attempt_count = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_attempt_count ELSE 0 END,
+                    cache_drop_started_at = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_started_at ELSE NULL END,
+                    cache_drop_last_attempt_at = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_last_attempt_at ELSE NULL END,
+                    cache_drop_next_retry_at = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_next_retry_at ELSE NULL END,
+                    cache_drop_last_error = CASE
+                        WHEN torrent_file_stats.cache_drop_status = 'in_progress'
+                        THEN torrent_file_stats.cache_drop_last_error ELSE NULL END,
+                    cache_dropped_at = NULL
+                """,
+                (
+                    torrent_hash, FILE_STATS_SCHEMA_VERSION, files_json,
+                    files_sha256, captured_at,
+                ),
+            )
             self.conn.execute(
                 """
                 INSERT OR IGNORE INTO imports
@@ -1123,13 +1198,107 @@ class StateDB:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    value["hash"], iso_now(), value["source"], value["arr_history_id"],
+                    value["hash"], captured_at, value["source"], value["arr_history_id"],
                     value["arr_media_id"], value["download_id"], value["title"],
                     value["imdb_id"], value["tmdb_id"], value["tvdb_id"],
                 ),
             )
             self.conn.execute("DELETE FROM pending_adds WHERE hash = ?", (torrent_hash,))
-        return value
+            self.conn.commit()
+            return value
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def clear_pending_for_imported(self, torrent_hash: str) -> None:
+        """Remove a stale competing claim for a hash already confirmed by another profile."""
+        with self.conn:
+            self.conn.execute(
+                """
+                DELETE FROM pending_adds
+                WHERE hash = ?
+                  AND EXISTS (SELECT 1 FROM imports WHERE imports.hash = pending_adds.hash)
+                """,
+                (torrent_hash,),
+            )
+
+    def pending_cache_drop_hashes(self, limit: int = MAX_PENDING_CACHE_DROPS_PER_RUN) -> list[str]:
+        now = iso_now()
+        stale_before = (
+            datetime.now(timezone.utc) - timedelta(seconds=CACHE_DROP_STALE_SEC)
+        ).isoformat()
+        rows = self.conn.execute(
+            """
+            SELECT hash
+            FROM torrent_file_stats
+            WHERE
+                (cache_drop_status = 'pending'
+                 AND (cache_drop_next_retry_at IS NULL OR cache_drop_next_retry_at <= ?))
+                OR
+                (cache_drop_status = 'in_progress' AND cache_drop_started_at < ?)
+            ORDER BY captured_at, hash
+            LIMIT ?
+            """,
+            (now, stale_before, max(0, int(limit))),
+        ).fetchall()
+        return [str(row["hash"]) for row in rows]
+
+    def claim_cache_drop(self, torrent_hash: str) -> bool:
+        now = iso_now()
+        stale_before = (
+            datetime.now(timezone.utc) - timedelta(seconds=CACHE_DROP_STALE_SEC)
+        ).isoformat()
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE torrent_file_stats
+                SET cache_drop_status = 'in_progress',
+                    cache_drop_attempt_count = cache_drop_attempt_count + 1,
+                    cache_drop_started_at = ?,
+                    cache_drop_last_attempt_at = ?,
+                    cache_drop_last_error = NULL
+                WHERE hash = ?
+                  AND (
+                    (cache_drop_status = 'pending'
+                     AND (cache_drop_next_retry_at IS NULL OR cache_drop_next_retry_at <= ?))
+                    OR
+                    (cache_drop_status = 'in_progress' AND cache_drop_started_at < ?)
+                  )
+                """,
+                (now, now, torrent_hash, now, stale_before),
+            )
+        return cur.rowcount == 1
+
+    def complete_cache_drop(self, torrent_hash: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE torrent_file_stats
+                SET cache_drop_status = 'dropped',
+                    cache_drop_started_at = NULL,
+                    cache_drop_next_retry_at = NULL,
+                    cache_drop_last_error = NULL,
+                    cache_dropped_at = ?
+                WHERE hash = ? AND cache_drop_status = 'in_progress'
+                """,
+                (iso_now(), torrent_hash),
+            )
+
+    def defer_cache_drop(self, torrent_hash: str, error: str) -> None:
+        now = datetime.now(timezone.utc)
+        retry_at = (now + timedelta(seconds=CACHE_DROP_RETRY_DELAY_SEC)).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE torrent_file_stats
+                SET cache_drop_status = 'pending',
+                    cache_drop_started_at = NULL,
+                    cache_drop_next_retry_at = ?,
+                    cache_drop_last_error = ?
+                WHERE hash = ? AND cache_drop_status = 'in_progress'
+                """,
+                (retry_at, str(error).replace("\n", " ")[:1000], torrent_hash),
+            )
 
     def rearm_failed_for_new_grab(
         self, grab: Grab, source: str, verification_timeout_sec: int,
@@ -2494,6 +2663,47 @@ def verification_evidence(record: dict[str, Any] | None) -> str | None:
     return None
 
 
+def normalized_file_stats(
+    record: dict[str, Any] | None, expected_hash: str,
+) -> list[dict[str, Any]]:
+    """Return the compact FileStats contract consumed by downstream STRM builders.
+
+    Array order is preserved because Kodi/Elementum uses the original FileStats
+    order as its zero-based oindex. The explicit order field is therefore not
+    required in this shared arr2torr table.
+    """
+    if not isinstance(record, dict):
+        raise ValueError("TorrServer FileStats record is not an object")
+    actual_hash = str(record.get("hash") or "").strip().lower()
+    if actual_hash != str(expected_hash).strip().lower():
+        raise ValueError(
+            f"TorrServer FileStats hash mismatch: got {actual_hash or 'missing'}, "
+            f"expected {expected_hash}"
+        )
+    problem = file_stats_problem(record)
+    if problem is not None:
+        raise ValueError(f"TorrServer FileStats are not usable: {problem}")
+
+    raw_files = None
+    for key in ("file_stats", "FileStats", "fileStats"):
+        if key in record:
+            raw_files = record.get(key)
+            break
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("TorrServer FileStats are missing or empty")
+
+    files: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_files, start=1):
+        file_id = as_int(item.get("id", item.get("ID")))
+        path = str(item.get("path", item.get("Path"))).strip()
+        raw_length = item.get("length", item.get("Length", item.get("size", item.get("Size", 0))))
+        length = as_int(raw_length)
+        if length is None or length < 0:
+            raise ValueError(f"TorrServer FileStats entry {index} has an invalid length")
+        files.append({"id": file_id, "path": path, "length": length})
+    return files
+
+
 def pending_deadline(row: dict[str, Any]) -> datetime | None:
     return parse_iso_datetime(row.get("deadline_at"))
 
@@ -2610,6 +2820,82 @@ def add_to_torrserver(cfg: Config, ts: HttpClient, grab: Grab, media: dict[str, 
     return response
 
 
+def drop_torrent_cache(
+    cfg: Config, ts: HttpClient, db: StateDB, torrent_hash: str,
+) -> bool:
+    """Unconditionally release TorrServer's runtime object after FileStats persist.
+
+    The saved TorrServer DB record is retained by action=drop. Failed/ambiguous
+    requests are kept in a durable retry queue; concurrent importer profiles
+    cannot claim the same drop at the same time.
+    """
+    if not db.claim_cache_drop(torrent_hash):
+        return False
+    url = normalize_url(cfg.torrserver_url, "/torrents")
+    try:
+        ts.request_json(
+            "POST", url, payload={"action": "drop", "hash": torrent_hash},
+            retry_count=0,
+        )
+    except Exception as exc:
+        db.defer_cache_drop(torrent_hash, str(exc))
+        logging.warning(
+            "CACHE_DROP_FAILED source=%s hash=%s retry_in_sec=%d error=%s",
+            cfg.name, torrent_hash, CACHE_DROP_RETRY_DELAY_SEC, exc,
+        )
+        return False
+
+    db.complete_cache_drop(torrent_hash)
+    logging.info(
+        "CACHE_DROPPED source=%s hash=%s action=drop db_record_preserved=true",
+        cfg.name, torrent_hash,
+    )
+    return True
+
+
+def confirm_verified_pending(
+    cfg: Config, ts: HttpClient, db: StateDB,
+    torrent_hash: str, record: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Persist FileStats first, then immediately issue TorrServer action=drop."""
+    completed = db.confirm_pending(torrent_hash, record)
+    if completed is not None:
+        drop_torrent_cache(cfg, ts, db, torrent_hash)
+    return completed
+
+
+def process_pending_cache_drops(
+    cfg: Config, ts: HttpClient, db: StateDB,
+) -> int:
+    """Retry a small bounded batch of previously failed/interrupted cache drops."""
+    attempted = 0
+    hashes = db.pending_cache_drop_hashes(MAX_PENDING_CACHE_DROPS_PER_RUN)
+    for torrent_hash in hashes:
+        if not db.claim_cache_drop(torrent_hash):
+            continue
+        url = normalize_url(cfg.torrserver_url, "/torrents")
+        attempted += 1
+        try:
+            ts.request_json(
+                "POST", url,
+                payload={"action": "drop", "hash": torrent_hash},
+                retry_count=0,
+            )
+        except Exception as exc:
+            db.defer_cache_drop(torrent_hash, str(exc))
+            logging.warning(
+                "CACHE_DROP_RETRY_FAILED source=%s hash=%s retry_in_sec=%d error=%s",
+                cfg.name, torrent_hash, CACHE_DROP_RETRY_DELAY_SEC, exc,
+            )
+        else:
+            db.complete_cache_drop(torrent_hash)
+            logging.info(
+                "CACHE_DROP_RETRIED source=%s hash=%s action=drop db_record_preserved=true",
+                cfg.name, torrent_hash,
+            )
+    return attempted
+
+
 def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed: bool = False) -> int:
     cfg = cfg.normalized()
     started = time.monotonic()
@@ -2625,6 +2911,8 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
     ts = HttpClient(cfg.timeout, cfg.user_agent)
     db = StateDB(cfg.state_db)
     try:
+        if not dry_run:
+            process_pending_cache_drops(cfg, ts, db)
         try:
             grabs = fetch_history(cfg, arr)
         except ImporterError:
@@ -2738,30 +3026,6 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
                 response = add_to_torrserver(
                     cfg, ts, grab, media, resolved_link=resolved_link,
                 )
-                submitted += 1
-                note_torrserver_success()
-                evidence = verification_evidence(response)
-                if evidence:
-                    completed = db.confirm_pending(grab.hash)
-                    if completed is not None:
-                        imported_hashes.add(grab.hash)
-                        added += 1
-                    logging.info(
-                        "ADDED source=%s hash=%s verification=%s immediate=true",
-                        cfg.name, grab.hash, evidence,
-                    )
-                    return 0
-
-                response_status = str(
-                    response.get("stat_string") or response.get("statString") or "accepted"
-                )
-                db.observe_pending(grab.hash, "add-accepted: " + response_status)
-                logging.info(
-                    "ADD_ACCEPTED_PENDING source=%s hash=%s stat=%s attempt=%d "
-                    "verification=queued-in-run",
-                    cfg.name, grab.hash, response_status, attempt,
-                )
-                return attempt
             except HttpStatusError as exc:
                 if is_release_permanent_add_rejection(exc):
                     note_torrserver_success()
@@ -2801,6 +3065,31 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
                     cfg.name, grab.hash, exc,
                 )
                 return attempt
+
+            submitted += 1
+            note_torrserver_success()
+            evidence = verification_evidence(response)
+            if evidence:
+                completed = confirm_verified_pending(cfg, ts, db, grab.hash, response)
+                if completed is not None:
+                    imported_hashes.add(grab.hash)
+                    added += 1
+                logging.info(
+                    "ADDED source=%s hash=%s verification=%s immediate=true",
+                    cfg.name, grab.hash, evidence,
+                )
+                return 0
+
+            response_status = str(
+                response.get("stat_string") or response.get("statString") or "accepted"
+            )
+            db.observe_pending(grab.hash, "add-accepted: " + response_status)
+            logging.info(
+                "ADD_ACCEPTED_PENDING source=%s hash=%s stat=%s attempt=%d "
+                "verification=queued-in-run",
+                cfg.name, grab.hash, response_status, attempt,
+            )
+            return attempt
 
         if dry_run:
             pending_map = {row["hash"]: row for row in db.pending_rows()}
@@ -2843,7 +3132,7 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
         for pending in db.pending_rows(source=cfg.name):
             h = str(pending.get("hash") or "").lower()
             if h in imported_hashes:
-                db.confirm_pending(h)
+                db.clear_pending_for_imported(h)
                 logging.info(
                     "PENDING_CLEARED source=%s hash=%s reason=already-in-import-history",
                     cfg.name, h,
@@ -3054,7 +3343,7 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
             note_torrserver_success()
             evidence = verification_evidence(details)
             if evidence:
-                completed = db.confirm_pending(h)
+                completed = confirm_verified_pending(cfg, ts, db, h, details)
                 if completed is not None:
                     imported_hashes.add(h)
                     added += 1
@@ -3209,7 +3498,7 @@ def run(cfg: Config, rebuild: bool = False, dry_run: bool = False, retry_failed:
                 note_torrserver_success()
                 evidence = verification_evidence(details)
                 if evidence:
-                    completed = db.confirm_pending(h)
+                    completed = confirm_verified_pending(cfg, ts, db, h, details)
                     if completed is not None:
                         imported_hashes.add(h)
                         added += 1
@@ -3304,7 +3593,7 @@ def config_from_file(path: str) -> Config:
         state_db=str(raw.get("state_db", "/var/lib/torr-arr-importer/state.db")),
         history_page_size=int(raw.get("history_page_size", DEFAULT_PAGE_SIZE)),
         timeout=int(raw.get("timeout", DEFAULT_TIMEOUT)),
-        user_agent=str(raw.get("user_agent", "torr-arr-importer/1.4.3")),
+        user_agent=str(raw.get("user_agent", "torr-arr-importer/1.4.4")),
         log_level=str(raw.get("log_level", "INFO")).upper(),
         log_file=str(raw.get("log_file", "")),
         retry_count=int(raw.get("retry_count", 2)),

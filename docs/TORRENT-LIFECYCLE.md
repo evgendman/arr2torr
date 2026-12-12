@@ -1,10 +1,10 @@
 # Torrent lifecycle and state transitions
 
-**Current implementation:** torr-arr-importer v1.4.3 on MINI-Ubuntu, production-validated 2026-12-10.  
-**Queue/state model:** v1.4.2 bounded verification window, inherited by v1.4.3.  
+**Release candidate:** torr-arr-importer v1.4.4 adds FileStats persistence and post-commit cache drop. The MINI-Ubuntu production deployment remains v1.4.3 until backups are verified.
+**Queue/state model:** v1.4.2 bounded verification window, retained in v1.4.4.
 **TorrServer behavior examined:** MatriX.145.
 
-This document describes the implemented lifecycle, not a proposed target. Production validation results and closed scope decisions are recorded in [ROADMAP.md](../ROADMAP.md).
+This document describes the v1.4.4 candidate lifecycle. The deployment gate and the v1.4.3 production baseline are recorded in [ROADMAP.md](../ROADMAP.md).
 
 ## 1. What counts as success
 
@@ -17,7 +17,7 @@ These are intermediate observations, not success:
 - `Torrent added`, `Torrent getting info`, `Torrent working` or `Torrent in db` without usable `FileStats`;
 - presence in TorrServer's persistent database alone.
 
-After validation, arr2torr moves the hash from `pending_adds` into shared `imports`. Normal runs then skip it, preserving the deliberate-removal safeguard. `--rebuild` is the explicit operator-controlled exception.
+In v1.4.4, after validation arr2torr persists the normalized FileStats and SHA-256 in `torrent_file_stats`, moves the hash from `pending_adds` into shared `imports`, and commits all three operations in one transaction. Only after commit does it issue `action=drop`. Normal runs then skip the hash, preserving the deliberate-removal safeguard. `--rebuild` is the explicit operator-controlled exception.
 
 This is the arr2torr-to-TorrServer hand-off contract. It does not prove that downstream STRM/NFO generation or Jellyfin playback succeeds.
 
@@ -41,6 +41,10 @@ All four Arr profiles share one SQLite database.
 | Store / status | Meaning |
 |---|---|
 | `imports` | Exact infohash passed the usable-FileStats success contract. |
+| `torrent_file_stats` | The ordered file ID/path/length list, schema version, SHA-256, capture timestamp and durable drop lifecycle for a hash verified by v1.4.4 or later. |
+| `torrent_file_stats.cache_drop_status = pending` | FileStats are committed; the immediate drop failed or is due for retry. |
+| `torrent_file_stats.cache_drop_status = in_progress` | One importer has claimed the drop request; claims older than 15 minutes are recoverable after interruption. |
+| `torrent_file_stats.cache_drop_status = dropped` | TorrServer acknowledged the drop request; its database record remains. |
 | `pending_adds.status = pending` | Active unresolved add/verification work. |
 | `pending_adds.status = verification_retry_wait` | A present-but-incomplete hash exhausted one or two verification windows and is deferred to the next run of its owning instance. |
 | `pending_adds.status = retry_wait` | A hash accepted previously was observed missing on two separate runs and is waiting for the bounded add-retry policy. |
@@ -58,6 +62,7 @@ All four Arr profiles share one SQLite database.
 5. If a candidate is absent and the retry policy permits it, prepare the release metadata and send one `action=add`.
 6. Inspect the immediate response. If valid FileStats are already present, confirm the import. Otherwise queue the hash for bounded verification.
 7. Promote a hash to `imports` only after the exact-hash FileStats success contract is satisfied.
+8. Persist FileStats, `imports` and pending-row removal atomically. After commit, issue `action=drop`; failed/interrupted drops are recorded for later retry.
 
 ### 4.1 Prowlarr download URL normalization
 
@@ -122,7 +127,24 @@ Eligible terminal release-specific failures can reach the configured native Rada
 
 The grouped Apprise critical notification is terminal-only. Pending and retry-wait states are silent. Delivery state is persisted in SQLite; an item is marked delivered only after an Apprise HTTP 2xx response. Failed delivery is retried using persisted backoff. Seerr Watchlist status, when enabled, is included in the same terminal message rather than sent as a separate warning.
 
-## 5. State transition summary
+## 5. FileStats persistence and runtime-cache release (v1.4.4)
+
+The `torrent_file_stats` row is keyed by canonical lowercase infohash and contains:
+- `schema_version`: the serialized file-list contract version;
+- `files_json`: array of `id`, `path`, and `length` objects, preserving TorrServer's original array order;
+- `files_sha256`: checksum of the exact compact JSON representation;
+- `captured_at`: time when the validated FileStats were committed;
+- `cache_drop_status`, attempt count, claim/attempt/retry timestamps, last error and completion timestamp.
+
+The SQLite transaction that writes FileStats also creates the successful `imports` record and removes `pending_adds`. A validation or transaction failure prevents the drop request. Once the commit succeeds, arr2torr makes an unconditional `action=drop` request. The TorrServer database membership record is retained; the active runtime object is closed.
+
+A failed/ambiguous request returns to `pending` with a five-minute delay. A later importer invocation retries no more than five due/stale drops. An `in_progress` lease older than 15 minutes is assumed interrupted and may be claimed again. Drop requests are not sent concurrently by two importer profiles for the same row.
+
+The policy deliberately accepts that `drop` can interrupt an active reader. A subsequent request may reactivate the saved torrent, but the upstream API does not promise transparent continuation of an existing playback connection.
+
+The migration creates the table in place and never backfills old `imports` rows. It does not enumerate TorrServer or activate any old torrent. Manual additions and hashes with no stored FileStats continue to use their normal TorrServer path.
+
+## 6. State transition summary
 
 | Event / observation | arr2torr state | Counter effect | Queue effect |
 |---|---|---|---|
@@ -138,8 +160,8 @@ The grouped Apprise critical notification is terminal-only. Pending and retry-wa
 | Network / HTTP 5xx / rate-limit / auth error | Deferred unresolved state | No torrent-failure counter | Release; retry later |
 | Release-specific permanent input rejection | `failed` | No artificial add retries | Terminal handling |
 
-## 6. Production validation and scope boundaries
+## 7. Production validation and scope boundaries
 
-The v1.4.3 runtime, CI and four-profile production results are documented in [ROADMAP.md](../ROADMAP.md). On 2026-12-10 the final shared SQLite check returned `integrity_check=ok`; imports=3746; pending_adds=1148 (all terminal `failed` rows); terminal_events=2; there were no active `pending` rows. All four systemd timers were enabled and had future scheduled executions.
+The v1.4.3 production baseline and the v1.4.4 pre-deployment gate are documented in [ROADMAP.md](../ROADMAP.md). On 2026-12-10 the final shared SQLite check returned `integrity_check=ok`; imports=3746; pending_adds=1148 (all terminal `failed` rows); terminal_events=2; there were no active `pending` rows. All four systemd timers were enabled and had future scheduled executions.
 
 The 2026-12-10 functional validation confirms the importer-to-TorrServer hand-off and usable FileStats. That batch did not re-test downstream torr2strm file generation, Jellyfin ingestion or playback; the existing end-to-end chain was separately exercised on 2026-10-21. Repeating downstream playback for each importer release is not a publication gate.

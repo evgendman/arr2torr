@@ -1,5 +1,17 @@
 # Changelog
 
+## torr-arr-importer v1.4.4 — persist FileStats and release TorrServer runtime cache (release candidate; production rollout pending backup)
+
+- Additive SQLite migration creates `torrent_file_stats`; existing `imports`, `pending_adds` and terminal history are preserved.
+- After FileStats for an exact infohash pass validation, persist the ordered file inventory (file ID, relative path and length) plus schema version, capture timestamp and SHA-256 checksum.
+- Persist the FileStats row, promote the successful import and remove the pending row in one SQLite transaction. A transaction/validation failure prevents `action=drop`.
+- After the transaction commits, issue unconditional TorrServer `action=drop` for that hash. TorrServer's saved database record is retained; only the active runtime object is released.
+- Track drop attempts in the same row. Network/API failures and interrupted attempts remain retryable; later importer invocations retry at most five due/stale drops, with a five-minute retry delay and a 15-minute stale-claim lease. A new verification preserves another profile’s active drop claim instead of issuing a concurrent duplicate.
+- Do not backfill old `imports` rows or scan/reactivate the existing TorrServer inventory during migration. FileStats are saved only for hashes whose valid structures are actually observed by v1.4.4.
+- Keep the existing five-slot verification window, add retry rules, deliberate-removal safeguard, blocklist/notification behavior and all four profile configuration formats unchanged.
+- **Validation:** 89 unit tests pass locally on Python 3.14; `py_compile` and `git diff --check` pass. Tag-specific CI matrix and production installation are release gates; production rollout is pending a verified backup of the current executable and SQLite database.
+- **Deployment:** not yet installed on MINI-Ubuntu. The current production executable remains v1.4.3 until pre-upgrade backups are verified.
+
 ## torr-arr-importer v1.4.3 — Prowlarr proxy URL normalization (installed, production-live-validated, merged and released; 2026-12-10)
 
 - Normalize recognized Prowlarr `/{indexer_id}/download` links by replacing the non-essential `file` label with `t` before the importer makes its HTTP request.
