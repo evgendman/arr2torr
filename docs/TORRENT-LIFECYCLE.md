@@ -1,10 +1,10 @@
 # Torrent lifecycle and state transitions
 
-**Installed runtime:** torr-arr-importer v1.4.4 is installed on MINI-Ubuntu (2026-12-12) after verified executable/SQLite backups. The isolated run persisted three FileStats snapshots and completed three cache drops; SQLite integrity was `ok`. All four production timers remain stopped intentionally while v1.5.0 is prepared.
-**Queue/state model:** v1.4.2 bounded verification window, retained in v1.4.4.
+**Installed runtime:** torr-arr-importer v1.5.0 is installed on MINI-Ubuntu (2026-12-12). The source matches PR #11 head `9f2c9c884e3bff54372b5e9c49af5a3902835428`. Automated tests and supported-version CI passed; the live Radarr-1080 quota sweep 1→2→3→4→2 confirmed dynamic slot caps, queue/resume and graceful shutdown. Final quota-3 settings for all four profiles and timer activation remain pending.
+**Queue/state model:** v1.5.0 independent per-hash workers with owner-partitioned per-profile slots.
 **TorrServer behavior examined:** MatriX.145.
 
-Sections 1–7 record the v1.4.4 lifecycle and its historical validation. The separate v1.5.0 section below is an unreleased candidate contract. Detailed chronology is recorded in [ROADMAP.md](../ROADMAP.md).
+Sections 1–7 describe the lifecycle and durable state transitions retained in v1.5.0. The v1.5.0 section below records its independent-worker scheduler. Detailed chronology is recorded in [ROADMAP.md](../ROADMAP.md).
 
 ## 1. What counts as success
 
@@ -167,9 +167,9 @@ The 2026-12-12 v1.4.4 production installation and isolated run are documented in
 The 2026-12-10 functional validation confirms the importer-to-TorrServer hand-off and usable FileStats. That batch did not re-test downstream torr2strm file generation, Jellyfin ingestion or playback; the existing end-to-end chain was separately exercised on 2026-10-21. Repeating downstream playback for each importer release is not a publication gate.
 
 
-## 8. v1.5.0 development candidate: per-profile FileStats workers
+## 8. v1.5.0: per-profile FileStats workers
 
-This section records the agreed but unreleased slot/worker model; it does not change the v1.4.4 runtime described above.
+This section describes the installed v1.5.0 slot/worker model.
 
 - Each Radarr/Sonarr profile has an independent TOML `max_in_flight` quota.
 - Shared SQLite slot rows use the composite primary key `(instance_id, slot_no)`. The owner may only manage its own rows.
@@ -180,4 +180,4 @@ This section records the agreed but unreleased slot/worker model; it does not ch
 - After valid FileStats are committed atomically with the import and pending-row changes, the worker releases its slot and sends `action=drop`. The durable drop retry is independent of worker-slot occupancy.
 - Graceful shutdown stops candidate production and joins workers after safe deferral. Hard-kill recovery is restricted to the same profile after it acquires its ProcessLock.
 
-Do not use the v1.5.0 candidate model as an operational procedure until its code review, supported-version CI, release approval and production deployment are explicitly complete.
+Use the v1.5.0 slot/worker model for operational diagnostics. The final per-profile quota configuration and systemd timer activation are separate rollout gates; see the [Roadmap](../ROADMAP.md).
