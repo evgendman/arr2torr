@@ -2,7 +2,7 @@
 
 ## v1.5.0 — independent FileStats workers with per-profile slot quotas
 
-**Status: implementation in progress on the clean branch `feature/v1.5.0-approved-per-profile-slots`, based directly on v1.4.4 commit `67c5655980411ae9acc9f341ee99026f35525321`. The architecture below was approved on 2026-12-12 and is binding.** The current local implementation passes 104 tests plus 15 subtests on Python 3.14.4; eight race/shutdown/drop/worker-finalization tests passed 10 consecutive rounds (80/80). The full review, supported-version GitHub Actions matrix and documentation audit remain release gates. Nothing from this candidate is deployed.
+**Status: implementation in progress on the clean branch `feature/v1.5.0-approved-per-profile-slots`, based directly on v1.4.4 commit `67c5655980411ae9acc9f341ee99026f35525321`. The architecture below was approved on 2026-12-12 and is binding.** The current local implementation passes 104 tests plus 15 subtests on Python 3.14.4; eight race/shutdown/drop/worker-finalization tests passed 10 consecutive rounds (80/80). The supported-version GitHub Actions matrix and documentation audit have passed; full source review and production deployment gates remain. Nothing from this candidate is deployed.
 
 ### Problem and design objective
 
@@ -74,7 +74,7 @@ The v1.4.4 candidate flow can perform slow Arr metadata lookup, Prowlarr URL res
 - [x] FileStats + imports + pending deletion commit atomically; the slot is released after commit and before cache-drop HTTP completion.
 - [x] Drop errors/retries do not retain verification slots; the inherited v1.4.4 durable drop tests cover retry recovery after interruption.
 - [x] Existing v1.4.4 regression suite passes, including exact-hash validation and persistence/drop tests.
-- [ ] GitHub Actions passes the Python 3.11, 3.12 and 3.14 matrix, including compilation and exact version check.
+- [x] GitHub Actions run [#206](https://github.com/evgendman/arr2torr/actions/runs/48984830680) passed on Python 3.11, 3.12 and 3.14: compile, all tests and exact version check.
 
 ### Main end-to-end acceptance scenario
 
@@ -85,7 +85,7 @@ Hash A is accepted by TorrServer and handed to its verification worker. The prod
 - [ ] Complete code review against every binding requirement above; any mismatch blocks the release.
 - [x] Run the full local test suite on Python 3.14.4: 104 tests and 15 subtests pass.
 - [x] Repeat eight race/shutdown/drop/worker-finalization tests 10 times: 80/80 pass.
-- [ ] Pass the supported GitHub Actions Python matrix.
+- [x] Pass the supported GitHub Actions Python matrix: run [#206](https://github.com/evgendman/arr2torr/actions/runs/48984830680) passed on 3.11/3.12/3.14.
 - [x] Audit README, CHANGELOG, Architecture, Installation, Operations, Torrent Lifecycle and all four profile TOML examples; preserve historical v1.4.x sections and label v1.5.0 separately as an unreleased candidate.
 - [x] Run `git diff --check` after documentation updates.
 - [ ] Create and verify pre-upgrade executable and transactionally consistent SQLite backups before any deployment.

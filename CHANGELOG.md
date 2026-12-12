@@ -9,7 +9,8 @@
 - Reserve a profile-owned slot before the first exact-hash GET/possible ADD. Each verification worker has its own SQLite connection and TorrServer HTTP client.
 - Commit FileStats/import/pending state atomically, release the verification slot after commit, and only then send `action=drop`; durable drop retries are independent of verification-slot occupancy.
 - **Local validation:** Python 3.14.4 compilation passed; 104 unit tests and 15 subtests pass. Eight race/shutdown/drop/worker-finalization tests passed 10 consecutive rounds (80/80).
-- **Release status:** development candidate only. GitHub Actions on Python 3.11/3.12/3.14, final source/documentation review and deployment gates remain pending. Nothing from v1.5.0 has been installed on production.
+- **CI:** GitHub Actions run [#206](https://github.com/evgendman/arr2torr/actions/runs/48984830680) passed on Python 3.11, 3.12 and 3.14 (compile, tests and version check).
+- **Release status:** development candidate only. Final source review and deployment gates remain pending. Nothing from v1.5.0 has been installed on production.
 
 ## torr-arr-importer v1.4.4 — persist FileStats and release TorrServer runtime cache (installed and isolated-live-validated; 2026-12-12)
 
